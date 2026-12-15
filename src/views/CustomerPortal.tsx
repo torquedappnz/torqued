@@ -144,6 +144,7 @@ interface ProfileViewProps {
   clearCustomerSession: () => void; logout: () => void;
   setView: (v: string) => void;
   onVehicleTransferred?: (rego: string) => void;
+  onEmailChanged?: (email: string, pkGrant: string | null) => void;
 }
 
 // ── EVQuoteRequest ────────────────────────────────────────────────────────────
@@ -301,7 +302,7 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
   const { userName, setUserName, customerEmail, customerOwnerId, location, setLocation, user, updateProfile,
     rego, vehicle, garageVehicles, passkeyCardState, setPasskeyCardState,
     mechanicAccess, accessLoading, loadMechanicAccess, revokeMechanicAccess,
-    clearCustomerSession, logout, onVehicleTransferred } = props;
+    clearCustomerSession, logout, onVehicleTransferred, onEmailChanged } = props;
 
   const [editName, setEditName] = React.useState(userName || '');
   const [editEmail, setEditEmail] = React.useState(customerEmail || '');
@@ -368,16 +369,20 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
     setUserName(editName);
     setLocation(editLocation);
     let ok = false;
+    let problem = '';
     try {
       // Always prefer the admin-keyed server endpoint when we have an ownerId — it bypasses RLS
       // and is reliable regardless of Supabase auth session state.
       if (customerOwnerId || customerEmail) {
         const r = await fetch('/api/customer/save-profile', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-passkey-grant': (() => { try { return JSON.parse(localStorage.getItem('torqued_customer_session') || 'null')?.pkGrant || ''; } catch { return ''; } })() },
           body: JSON.stringify({ email: customerEmail, ownerId: customerOwnerId, name: editName, email_update: editEmail !== customerEmail ? editEmail : undefined, homeLocation: editLocation }),
         });
         const d = await r.json().catch(() => ({}));
         ok = d.ok === true;
+        problem = d.error || '';
+        // Stay signed in under the new email after a refresh.
+        if (ok && d.email) onEmailChanged?.(d.email, d.pkGrant || null);
       } else if (user) {
         await updateProfile({ name: editName, homeLocation: editLocation });
         ok = true;
@@ -388,7 +393,7 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } else {
-      alert('Could not save profile — please try again.');
+      alert(/already uses/.test(problem) ? problem : 'Could not save profile — please try again.');
     }
   };
 
@@ -1026,15 +1031,64 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const SESSION_TTL = 48 * 60 * 60 * 1000;
   const [customerVerifiedAt, setCustomerVerifiedAt] = useState<number | null>(null);
   const garageUnlocked = customerVerifiedAt != null && (Date.now() - customerVerifiedAt) < SESSION_TTL;
-  const persistCustomerSession = (s: { ownerId: string | null; email: string; rego: string; vehicles: any[]; pkGrant?: string | null }) => {
+  const readCustomerSession = (): any | null => { try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch { return null; } };
+  // If the browser's storage is full the session wouldn't save, and the next refresh would
+  // sign the customer out — so make room by dropping the cached health insights.
+  const writeCustomerSession = (session: any) => {
+    const json = JSON.stringify(session);
+    try { localStorage.setItem(SESSION_KEY, json); return; } catch { /* storage full */ }
+    try {
+      Object.keys(localStorage).filter(k => k.startsWith(HEALTH_CACHE_PREFIX)).forEach(k => localStorage.removeItem(k));
+      localStorage.setItem(SESSION_KEY, json);
+    } catch { /* storage blocked (private window) */ }
+  };
+  // emptyConfirmed: the account really has no cars (last one removed, or the server said so).
+  // Otherwise an empty list never overwrites cars already saved for the same customer.
+  const persistCustomerSession = (s: { ownerId: string | null; email: string; rego: string; vehicles: any[]; pkGrant?: string | null; emptyConfirmed?: boolean }) => {
     const at = Date.now();
     setCustomerVerifiedAt(at);
-    try {
+    const { emptyConfirmed, ...next } = s;
+    const prev = readCustomerSession();
+    const same = !!prev && (next.ownerId ? prev.ownerId === next.ownerId : !prev.ownerId && (prev.email || '') === (next.email || ''));
+    const email = next.email || (same ? prev.email : '') || '';
+    writeCustomerSession({
+      ...next, email,
+      vehicles: !next.vehicles.length && !emptyConfirmed && same ? (prev.vehicles ?? []) : next.vehicles,
+      unsaved: same ? (prev.unsaved ?? []) : [],
       // Keep the passkey grant from an earlier verification unless a new one was issued.
-      const prev = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
-      const pkGrant = s.pkGrant || (prev?.email && prev.email === s.email ? prev.pkGrant : null) || null;
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ ...s, pkGrant, verifiedAt: at }));
-    } catch {}
+      pkGrant: next.pkGrant || (prev?.email && prev.email === email ? prev.pkGrant : null) || null,
+      verifiedAt: at,
+    });
+  };
+  const customerOwnerIdRef = useRef<string | null>(null);
+  customerOwnerIdRef.current = customerOwnerId;
+  const garageVehiclesRef = useRef<Vehicle[]>([]);
+  garageVehiclesRef.current = garageVehicles;
+  // Whatever is in the garage survives a refresh, not just what was there at sign-in.
+  useEffect(() => {
+    if (!garageUnlocked || !garageVehicles.length) return;
+    const s = readCustomerSession();
+    if (s) writeCustomerSession({ ...s, vehicles: garageVehicles });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [garageVehicles, garageUnlocked]);
+  // Save a car to the account. If that fails (bad connection), remember it and retry on the next load.
+  const saveCarToAccount = async (ownerId: string, v: Vehicle): Promise<'saved' | 'taken' | 'failed'> => {
+    let result: 'saved' | 'taken' | 'failed' = 'failed';
+    try {
+      const r = await fetch('/api/customer/add-vehicle', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant }),
+      });
+      result = r.ok ? 'saved' : r.status === 409 ? 'taken' : 'failed';
+    } catch { /* offline */ }
+    const s = readCustomerSession();
+    if (s && s.ownerId === ownerId) {
+      const rest = (s.unsaved ?? []).filter((x: string) => x !== v.rego);
+      writeCustomerSession({ ...s, unsaved: result === 'failed' ? [...rest, v.rego] : rest });
+    }
+    // Someone else's car: fine to quote, but it isn't one of "My vehicles".
+    if (result === 'taken') setGarageVehicles(prev => prev.filter(g => g.rego !== v.rego));
+    return result;
   };
   // A customer can add a passkey once they've verified their email code (or used a passkey).
   const customerCanAddPasskey = () => {
@@ -1335,18 +1389,32 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       setActiveJobs(mapped);
     } catch { /* keep local jobs */ }
   };
-  // Sync vehicle list from server when garage unlocks — clears stale cached vehicles
+  // Sync the vehicle list from the server when the garage unlocks. The saved list only changes
+  // on a real answer: if the request fails, the cars already on screen stay put.
   useEffect(() => {
     if (!garageUnlocked || !customerOwnerId) return;
-    fetch(`/api/customer/vehicles?ownerId=${encodeURIComponent(customerOwnerId)}`)
-      .then(r => r.ok ? r.json() : null)
-      .then(d => {
-        if (d?.vehicles) {
-          const fresh = d.vehicles.map((r: any) => ({ id: r.rego, rego: r.rego, make: r.make, model: r.model, year: r.year, variant: r.variant ?? undefined, mileage: r.mileage ?? 0, thumbnail: r.thumbnail ?? undefined }));
-          setGarageVehicles(fresh);
-          persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: fresh[0]?.rego ?? '', vehicles: fresh });
-        }
-      }).catch(() => {});
+    const ownerId = customerOwnerId;
+    let cancelled = false;   // signed out (or switched account) before the answer arrived
+    (async () => {
+      const stored = readCustomerSession();
+      const unsaved: string[] = stored?.ownerId === ownerId ? (stored.unsaved ?? []) : [];
+      const stillUnsaved = new Set<string>();
+      for (const car of (stored?.vehicles ?? []).filter((v: any) => unsaved.includes(v.rego))) {
+        if (await saveCarToAccount(ownerId, car) === 'failed') stillUnsaved.add(car.rego);
+        if (cancelled) return;
+      }
+      const before = new Set(garageVehiclesRef.current.map(v => v.rego));
+      const r = await fetch(`/api/customer/vehicles?ownerId=${encodeURIComponent(ownerId)}`);
+      const d = r.ok ? await r.json() : null;
+      if (cancelled || !Array.isArray(d?.vehicles)) return;
+      const fresh: Vehicle[] = d.vehicles.map((v: any) => ({ id: v.rego, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant ?? undefined, mileage: v.mileage ?? 0, thumbnail: v.thumbnail ?? undefined }));
+      const onAccount = new Set(fresh.map(v => v.rego));
+      // Keep cars added while we were asking, and any that still couldn't be saved.
+      const merged = [...fresh, ...garageVehiclesRef.current.filter(v => !onAccount.has(v.rego) && (!before.has(v.rego) || stillUnsaved.has(v.rego)))];
+      setGarageVehicles(merged);
+      persistCustomerSession({ ownerId, email: customerEmail, rego: merged[0]?.rego ?? '', vehicles: merged, emptyConfirmed: true });
+    })().catch(() => {});
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [garageUnlocked, customerOwnerId]);
 
@@ -1816,7 +1884,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!plate) return;
     // Booking + payment proves ownership → grant a 48h garage session
     if (!garageUnlocked) {
-      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: plate, vehicles: garageVehicles });
+      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: plate, vehicles: garageVehicles.length ? garageVehicles : vehicle ? [vehicle] : [] });
     }
     if (pkPrompted || !passkeysSupported()) return;
     setPkPrompted(true);
@@ -2522,11 +2590,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       }
       // Ensure this car is in the garage list + auto-save to account if logged in
       setGarageVehicles(prev => prev.some(g => g.rego === v.rego) ? prev : [...prev, v]);
-      if (customerOwnerId) {
-        fetch('/api/customer/add-vehicle', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ownerId: customerOwnerId, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant }),
-        }).catch(() => {});
+      if (customerOwnerIdRef.current) {
+        saveCarToAccount(customerOwnerIdRef.current, v);
       } else if (user) {
         try { await registerVehicle(v); } catch {}
       }
@@ -5936,7 +6001,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       // Remove from local state and persisted session regardless
       const updated = garageVehicles.filter(v => v.rego !== rego);
       setGarageVehicles(updated);
-      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: updated[0]?.rego ?? '', vehicles: updated });
+      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: updated[0]?.rego ?? '', vehicles: updated, emptyConfirmed: true });
       if (vehicle?.rego === rego) setVehicle(null);
     } catch { alert('Could not remove vehicle — try again.'); }
     finally { setRemovingRego(null); }
@@ -6010,6 +6075,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         clearCustomerSession={clearCustomerSession}
         logout={logout}
         setView={setView}
+        onEmailChanged={(email, pkGrant) => {
+          setCustomerEmail(email);
+          const s = readCustomerSession();
+          if (s) writeCustomerSession({ ...s, email, pkGrant: pkGrant || null });
+        }}
         onVehicleTransferred={(r) => {
           setGarageVehicles(prev => prev.filter(v => v.rego !== r));
           if (vehicle?.rego === r) setVehicle(null);

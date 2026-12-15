@@ -1495,10 +1495,21 @@ app.post('/api/customer/save-profile', async (req, res) => {
     if (email_update && email_update.trim() && email_update !== email) fields.email = email_update.trim();
     if (Object.keys(fields).length === 0) return res.json({ ok: true });
     let error: any = null;
+    let previousEmail: string | null = null;
     if (ownerId) {
-      // Prefer upsert so the row is created if it doesn't exist yet
-      const upsertRow = { id: ownerId, ...(email ? { email } : {}), ...fields };
-      ({ error } = await supabase.from('profiles').upsert(upsertRow, { onConflict: 'id', ignoreDuplicates: false }));
+      const { data: current, error: curErr } = await supabase.from('profiles').select('id, email').eq('id', ownerId).maybeSingle();
+      if (curErr) throw new Error(curErr.message);
+      previousEmail = current?.email ?? null;
+      if (fields.email) {
+        // One account per email: sign-in finds the account by it.
+        const { data: taken, error: takenErr } = await supabase.from('profiles').select('id').ilike('email', fields.email.replace(/[\\%_]/g, '\\$&')).neq('id', ownerId).limit(1);
+        if (takenErr) throw new Error(takenErr.message);
+        if (taken?.length) return res.json({ ok: false, error: 'Another Torqued account already uses that email.' });
+      }
+      // Existing account: only write what changed. (Sending the browser's copy of the email
+      // here used to undo an earlier email change.)
+      if (current) ({ error } = await supabase.from('profiles').update(fields).eq('id', ownerId));
+      else ({ error } = await supabase.from('profiles').upsert({ id: ownerId, ...(email ? { email } : {}), ...fields }, { onConflict: 'id', ignoreDuplicates: false }));
     } else {
       ({ error } = await (supabase.from('profiles').update(fields) as any).ilike('email', email.trim()));
     }
@@ -1506,8 +1517,17 @@ app.post('/api/customer/save-profile', async (req, res) => {
     // Also update Supabase auth email if changed
     if (fields.email && ownerId) {
       try { await supabase.auth.admin.updateUserById(ownerId, { email: fields.email }); } catch {}
+      // Customer passkeys are stored under the email, so they move with it.
+      if (previousEmail) {
+        const { error: pkErr } = await supabase.from('webauthn_credentials').update({ owner_ref: normRef('customer', fields.email) })
+          .eq('actor_type', 'customer').eq('owner_ref', normRef('customer', previousEmail));
+        if (pkErr) console.error('[save-profile] passkeys not moved:', pkErr.message);
+      }
     }
-    res.json({ ok: true });
+    // Still signed in under the new email (only if the caller had proved the old one).
+    const proved = await passkeyCaller(req, 'customer');
+    const pkGrant = fields.email && previousEmail && proved === normRef('customer', previousEmail) ? customerPasskeyGrant(fields.email) : null;
+    res.json({ ok: true, email: fields.email || null, pkGrant });
   } catch (err) { console.error('[save-profile]', err); res.json({ ok: false }); }
 });
 
@@ -1777,7 +1797,9 @@ app.post('/api/passkey/auth-verify', async (req, res) => {
     let email: string | null = null, ownerId: string | null = null, vehicles: any[] = [], rego = '';
     const ownerRef = String(cred.owner_ref);
     if (ownerRef.includes('@')) {
-      const { data: profile } = await supabase.from('profiles').select('id, email').ilike('email', ownerRef).maybeSingle();
+      const { data: found, error: findErr } = await supabase.from('profiles').select('id, email, role').ilike('email', ownerRef.replace(/[\\%_]/g, '\\$&')).limit(5);
+      if (findErr) throw new Error(findErr.message);
+      const profile = (found ?? []).find((p: any) => p.role === 'customer') || found?.[0];
       if (profile) { ownerId = profile.id; email = profile.email; }
     } else {
       const { data: vehicle } = await supabase.from('vehicles').select('owner_id').eq('rego', ownerRef.toUpperCase()).maybeSingle();
@@ -1788,8 +1810,12 @@ app.post('/api/passkey/auth-verify', async (req, res) => {
         email = p?.email ?? null;
       }
     }
-    if (ownerId) {
-      const { data: rows } = await supabase.from('vehicles').select('rego, make, model, year, variant, mileage, thumbnail').eq('owner_id', ownerId);
+    // A passkey left over from an old email has no account behind it. Signing in anyway
+    // would show an empty garage, so say what happened instead.
+    if (!ownerId) return res.status(404).json({ error: 'This passkey belongs to an old email that no longer has a Torqued account. Use the emailed code this time, then add a new passkey in Profile.' });
+    {
+      const { data: rows, error: carErr } = await supabase.from('vehicles').select('rego, make, model, year, variant, mileage, thumbnail').eq('owner_id', ownerId);
+      if (carErr) throw new Error(carErr.message);
       vehicles = rows ?? [];
       rego = vehicles[0]?.rego ?? rego;
     }
@@ -2499,6 +2525,16 @@ app.post('/api/customer/register', async (req, res) => {
 
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+
+    // Never take a car off the account it already belongs to.
+    const { data: plate, error: plateErr } = await supabase.from('vehicles').select('owner_id').eq('rego', formattedRego).maybeSingle();
+    if (plateErr) throw new Error(plateErr.message);
+    if (plate?.owner_id) {
+      const { data: owner } = await supabase.from('profiles').select('email').eq('id', plate.owner_id).maybeSingle();
+      if (String(owner?.email || '').toLowerCase() !== String(email).trim().toLowerCase()) {
+        return res.status(409).json({ error: 'This plate is already on another Torqued account. Sign in with that account, or ask the owner to transfer it to you.' });
+      }
+    }
 
     // Create Supabase auth user
     const { data: authData, error: authError } = await supabase.auth.admin.createUser({
@@ -8494,10 +8530,18 @@ app.get('/api/customer/vehicles', async (req, res) => {
     if (!ownerId) return res.status(400).json({ error: 'ownerId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    const { data } = await supabase
+    // The browser replaces its saved garage with this list, so a database error or an
+    // unknown account must never look like "this customer has no cars".
+    const { data, error } = await supabase
       .from('vehicles')
       .select('rego, make, model, year, variant, mileage, thumbnail')
       .eq('owner_id', ownerId);
+    if (error) throw new Error(error.message);
+    if (!data?.length) {
+      const { data: account, error: accErr } = await supabase.from('profiles').select('id').eq('id', ownerId).maybeSingle();
+      if (accErr) throw new Error(accErr.message);
+      if (!account) return res.status(404).json({ error: 'Account not found' });
+    }
     res.json({ vehicles: data ?? [] });
   } catch (err) {
     console.error('[customer/vehicles]', err);
@@ -8601,17 +8645,19 @@ app.post('/api/customer/add-vehicle', async (req, res) => {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
-    const { data: existing } = await supabase
-      .from('vehicles').select('rego, owner_id').eq('rego', formattedRego).single();
+    const { data: existing, error: findErr } = await supabase
+      .from('vehicles').select('rego, owner_id').eq('rego', formattedRego).maybeSingle();
+    if (findErr) throw new Error(findErr.message);
 
+    let saveErr: any = null;
     if (existing) {
       if (existing.owner_id && existing.owner_id !== ownerId) {
         return res.status(409).json({ error: 'This plate is already registered to another account.' });
       }
-      await supabase.from('vehicles').update({ owner_id: ownerId }).eq('rego', formattedRego);
+      ({ error: saveErr } = await supabase.from('vehicles').update({ owner_id: ownerId }).eq('rego', formattedRego));
     } else {
       // Not in registry yet — create a minimal record owned by this customer
-      await supabase.from('vehicles').insert({
+      ({ error: saveErr } = await supabase.from('vehicles').insert({
         rego: formattedRego,
         owner_id: ownerId,
         make: make || 'Unknown',
@@ -8619,8 +8665,9 @@ app.post('/api/customer/add-vehicle', async (req, res) => {
         year: year || new Date().getFullYear(),
         variant: variant || null,
         mileage: mileage || 0,
-      });
+      }));
     }
+    if (saveErr) throw new Error(saveErr.message);
 
     const { data: vehicle } = await supabase
       .from('vehicles')
