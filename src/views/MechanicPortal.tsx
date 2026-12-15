@@ -1418,6 +1418,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           regos: editCustomer.regos || [],
           oldEmail: editCustomer.email || undefined,
           oldPhone: editCustomer.phone || undefined,
+          oldName: editCustomer.name || undefined,
           name: editCustForm.name || editCustForm.company || editCustForm.legalName, email: editCustForm.email, phone: editCustForm.phone,
         }),
       });

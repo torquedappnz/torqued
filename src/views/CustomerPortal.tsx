@@ -1066,6 +1066,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   };
   const customerOwnerIdRef = useRef<string | null>(null);
   customerOwnerIdRef.current = customerOwnerId;
+  const customerEmailRef = useRef('');
+  customerEmailRef.current = customerEmail;
   const garageVehiclesRef = useRef<Vehicle[]>([]);
   garageVehiclesRef.current = garageVehicles;
   // Whatever is in the garage survives a refresh, not just what was there at sign-in.
@@ -1443,7 +1445,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       // Keep cars added while we were asking, and any that still couldn't be saved.
       const merged = [...fresh, ...garageVehiclesRef.current.filter(v => !onAccount.has(v.rego) && (!before.has(v.rego) || stillUnsaved.has(v.rego)))];
       setGarageVehicles(merged);
-      persistCustomerSession({ ownerId, email: customerEmail, rego: merged[0]?.rego ?? '', vehicles: merged, emptyConfirmed: true });
+      persistCustomerSession({ ownerId, email: customerEmailRef.current, rego: merged[0]?.rego ?? '', vehicles: merged, emptyConfirmed: true });
     })().catch(() => {});
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2319,6 +2321,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       .then(d => {
         if (d.name) setUserName(d.name);
         if (d.homeLocation) setLocation(d.homeLocation);
+        // The account is the truth for the email too (it may have been changed on another device).
+        if (d.email && d.email !== customerEmail) {
+          setCustomerEmail(d.email);
+          const s = readCustomerSession();
+          if (s?.ownerId === customerOwnerId) writeCustomerSession({ ...s, email: d.email, pkGrant: null });
+        }
       })
       .catch(() => {});
   }, [customerOwnerId, userProfile]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2536,12 +2544,17 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     return new Date(dateStr).getTime() || 0;
   };
 
+  // Switching cars: answers still on their way for the previous car are ignored.
+  const carLoadRef = useRef(0);
   const loadVehicleByRego = async (rego: string) => {
+    const load = ++carLoadRef.current;
+    const current = () => carLoadRef.current === load;
     setManualHistory([]);
     try {
       const res = await fetch(`/api/vehicles/${rego}`);
       if (!res.ok) throw new Error('Vehicle not found');
       const data = await res.json();
+      if (!current()) return;
       const v: Vehicle = {
         id: data.rego,
         rego: data.rego,
@@ -2562,6 +2575,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         fetch(`/api/vehicles/lookup?make=${encodeURIComponent(data.make)}&model=${encodeURIComponent(data.model)}&year=${encodeURIComponent(data.year)}`)
           .then(r => r.ok ? r.json() : null)
           .then((d: any) => {
+            if (!current()) return;
             const results = d?.results ?? [];
             // Always keep the full candidate list, even when exactly one matched and
             // got auto-selected — otherwise clicking "change" later has nothing to
@@ -2587,9 +2601,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       setVehicleOilType(specs?.oil_type ?? null);
       // Fetch fleet prices in background and overlay onto vehiclePrices so the
       // Step 2 tally and Step 4 mechanic list reflect real parts_data midpoints.
-      fetch(`/api/fleet-prices?rego=${encodeURIComponent(rego)}${vehicleModelSpec?.id ? `&vehicleModelId=${encodeURIComponent(vehicleModelSpec.id)}` : ''}`)
+      // No variant here: the one in memory belongs to the car that was open before this one.
+      fetch(`/api/fleet-prices?rego=${encodeURIComponent(rego)}`)
         .then(r => r.json())
         .then((fp: any) => {
+          if (!current()) return;
           if (fp?.vehicleId) setFleetVehicleId(fp.vehicleId);
           if (fp?.timingDrive) setVehicleTimingDrive(fp.timingDrive as 'belt' | 'chain' | 'na');
           setWaterPumpRecommended(!!fp?.waterPumpRecommended);

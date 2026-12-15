@@ -1261,48 +1261,36 @@ app.get('/api/mechanic/customers', async (req, res) => {
 });
 
 // POST /api/mechanic/update-customer — a workshop edits a customer's contact details.
-// The mechanic-customers list is aggregated from bookings, so we update this mechanic's
-// bookings for the customer's vehicles AND the linked customer profile so edits stick.
+// The mechanic-customers list is aggregated from bookings, so we update this mechanic's own
+// bookings for that customer. The customer's Torqued account is never changed from here.
 app.post('/api/mechanic/update-customer', async (req, res) => {
   try {
-    const { mechanicId, regos, oldEmail, oldPhone, name, email, phone } = req.body;
+    const { mechanicId, oldEmail, oldPhone, oldName, regos, name, email, phone } = req.body;
     if (!mechanicId) return res.status(400).json({ error: 'mechanicId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
-    const regoList: string[] = Array.isArray(regos) ? regos.map((r: string) => String(r).toUpperCase().trim()).filter(Boolean) : [];
-
     // Build the patch for booking rows (note: bookings use customer_phone, not phone).
+    const text = (v: any) => (typeof v === 'string' ? v.trim() : '');
     const bookingPatch: Record<string, any> = {};
-    if (typeof name === 'string') bookingPatch.customer_name = name.trim();
-    if (typeof email === 'string' && email.trim()) bookingPatch.email = email.trim();
-    if (typeof phone === 'string') bookingPatch.customer_phone = phone.trim();
+    if (text(name)) bookingPatch.customer_name = text(name);
+    if (text(email)) bookingPatch.email = text(email);
+    if (text(phone)) bookingPatch.customer_phone = text(phone);
     if (Object.keys(bookingPatch).length === 0) return res.status(400).json({ error: 'Nothing to update' });
 
-    // Update this mechanic's bookings matching the customer's vehicles.
-    if (regoList.length) {
-      await supabase.from('bookings').update(bookingPatch).eq('mechanic_id', mechanicId).in('vehicle_rego', regoList);
-    }
-    // Also catch bookings matched by the customer's previous email/phone (e.g. no rego).
-    if (oldEmail) await supabase.from('bookings').update(bookingPatch).eq('mechanic_id', mechanicId).eq('email', oldEmail);
-    if (oldPhone) await supabase.from('bookings').update(bookingPatch).eq('mechanic_id', mechanicId).eq('customer_phone', oldPhone);
+    // Only this person's bookings: matched by who they were before the edit, never by car alone.
+    // (A car can also be linked to an insurer or a business it's billed to.)
+    const mine = () => supabase.from('bookings').update(bookingPatch).eq('mechanic_id', mechanicId);
+    const results: any[] = [];
+    if (text(oldEmail)) results.push(await mine().ilike('email', text(oldEmail).replace(/[\\%_]/g, '\\$&')));
+    if (text(oldPhone)) results.push(await mine().eq('customer_phone', text(oldPhone)));
+    const regoList: string[] = Array.isArray(regos) ? regos.map((r: string) => String(r).toUpperCase().trim()).filter(Boolean) : [];
+    if (!text(oldEmail) && !text(oldPhone) && text(oldName) && regoList.length) results.push(await mine().eq('customer_name', text(oldName)).in('vehicle_rego', regoList));
+    const failed = results.find(r => r.error);
+    if (failed) throw new Error(failed.error.message);
 
-    // Propagate to the customer's profile (resolved via any of their vehicles).
-    let ownerId: string | null = null;
-    for (const rego of regoList) {
-      const { data: v } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).maybeSingle();
-      if (v?.owner_id) { ownerId = v.owner_id; break; }
-    }
-    if (ownerId) {
-      const profilePatch: Record<string, any> = {};
-      if (typeof name === 'string') profilePatch.name = name.trim();
-      if (typeof email === 'string' && email.trim()) profilePatch.email = email.trim();
-      if (typeof phone === 'string') profilePatch.phone = phone.trim();
-      if (Object.keys(profilePatch).length) {
-        await supabase.from('profiles').update(profilePatch).eq('id', ownerId);
-        if (profilePatch.email) { try { await supabase.auth.admin.updateUserById(ownerId, { email: profilePatch.email }); } catch {} }
-      }
-    }
+    // The customer's own Torqued account (name, sign-in email, phone) is theirs to change.
+    // A workshop editing its contact list must never touch it.
     res.json({ success: true });
   } catch (err) {
     console.error('[mechanic/update-customer]', err);
@@ -6058,7 +6046,11 @@ app.get('/api/fleet-prices', async (req, res) => {
         .select('id, timing_drive, make, model, submodel, year_from')
         .eq('id', vehicleModelIdParam)
         .single();
-      if (vm) {
+      // A variant only counts for a car of the same make. Anything else is left over from the
+      // car viewed before this one: it would misprice this car and relabel it.
+      const { data: car } = rego ? await supabase.from('vehicles').select('make').eq('rego', rego).maybeSingle() : { data: null };
+      const sameMake = !car?.make || !vm?.make || normalizeMake(car.make).toLowerCase() === normalizeMake(vm.make).toLowerCase();
+      if (vm && sameMake) {
         vmRows = [vm];
         custVehicle = { make: vm.make, model: vm.model, year: vm.year_from ?? undefined };
         confirmedSubmodel = vm.submodel || null;
