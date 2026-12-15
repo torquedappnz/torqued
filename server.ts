@@ -7,6 +7,7 @@ import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
+import { serviceInsight, serviceDateMs, type ServiceInsight } from './src/lib/serviceStatus.js';
 
 dotenv.config();
 
@@ -7274,6 +7275,8 @@ app.post('/api/ai/health-insights', async (req, res) => {
           .eq('status', 'completed')
           .order('completed_at', { ascending: false }).limit(10),
       ]);
+      // "Couldn't read the history" must not be shown as "no history".
+      if (histRes.error || jobsRes.error) throw new Error((histRes.error || jobsRes.error)!.message);
       const dbHistory: any[] = histRes.data ?? [];
       const jobHistory = dropPpiBookingDuplicates(jobsRes.data ?? [], dbHistory).map((j: any) => {
         // Describe the work: standard services, else the quote's parts/notes, else the description.
@@ -7290,7 +7293,7 @@ app.post('/api/ai/health-insights', async (req, res) => {
         };
       });
       const combined = [...dbHistory, ...jobHistory]
-        .sort((a, b) => (b.service_date || '').localeCompare(a.service_date || ''))
+        .sort((a, b) => (serviceDateMs(b.service_date) ?? 0) - (serviceDateMs(a.service_date) ?? 0))
         .slice(0, 20);
       if (combined.length > 0) history = combined;
     }
@@ -7308,67 +7311,50 @@ app.post('/api/ai/health-insights', async (req, res) => {
       }
     }
 
+    history = (Array.isArray(history) ? history : []).slice(0, 20)
+      .map((h: any) => ({ service_date: h?.service_date ?? h?.date ?? null, work_done: h?.work_done ?? h?.work ?? '', mileage: h?.mileage ?? null, provider: h?.provider ?? null }));
     const hasHistory = history.length > 0;
 
-    // Return cached insights if mileage + history count unchanged
-    const cacheKey = `v3|${formattedRego}|${resolvedMileage ?? 0}|${history.length}`;
+    // Return cached insights if the mileage and history are unchanged
+    const cacheKey = `v4|${formattedRego}|${resolvedMileage ?? 0}|${crypto.createHash('sha1').update(JSON.stringify(history)).digest('hex')}`;
     const cached = _aiInsightCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < AI_INSIGHT_TTL) {
       return res.json({ insights: cached.insights, hasHistory: cached.hasHistory, cached: true });
     }
 
     const historyText = hasHistory
-      ? `Service history (most recent first):\n${history.slice(0, 20).map((h: any) => `- ${h.service_date || 'unknown date'}: ${h.work_done}${h.mileage ? ` at ${h.mileage} km` : ''}${h.provider ? ` (${h.provider})` : ''}`).join('\n')}`
+      ? `Service history (most recent first):\n${history.map((h: any, n: number) => `${n + 1}. ${h.service_date || 'unknown date'}: ${h.work_done}${h.mileage ? ` at ${h.mileage} km` : ''}${h.provider ? ` (${h.provider})` : ''}`).join('\n')}`
       : 'No service history on file.';
-
-    // Estimate annual mileage from the two most-separated history entries with both date and mileage
-    let annualKmEstimate: number | null = null;
-    const withBoth = history.filter((h: any) => h.service_date && h.mileage && Number(h.mileage) > 0);
-    if (withBoth.length >= 2) {
-      const sorted = [...withBoth].sort((a: any, b: any) => a.service_date.localeCompare(b.service_date));
-      const oldest = sorted[0], newest = sorted[sorted.length - 1];
-      const years = (new Date(newest.service_date).getTime() - new Date(oldest.service_date).getTime()) / (365.25 * 24 * 3600 * 1000);
-      const kmSpan = Number(newest.mileage) - Number(oldest.mileage);
-      if (years >= 0.25 && kmSpan > 0) annualKmEstimate = Math.round(kmSpan / years);
-    }
 
     const km = Number(resolvedMileage) || 0;
     const today = new Date().toISOString().slice(0, 10);
-    const annualKmLine = annualKmEstimate
-      ? `Estimated annual mileage: ~${annualKmEstimate.toLocaleString()} km/year (calculated from service history).`
-      : `Estimated annual mileage: unknown — use km-based intervals only for time projections.`;
-
     const prompt = `You are an NZ vehicle service advisor. Today is ${today}.
 
 Vehicle: ${resolvedYear || 'unknown year'} ${resolvedMake || ''} ${resolvedModel || ''} (${formattedRego || ''}), current odometer: ${km ? `${km.toLocaleString()} km` : 'unknown'}.
-${annualKmLine}
 
 ${historyText}
 
-Your job: list the SCHEDULED MAINTENANCE this ${resolvedMake || 'vehicle'} needs, based on the manufacturer's service schedule for this model and engine, its current mileage, and the known service history above. Rules:
-1. Scheduled maintenance only: engine oil & filter, air / cabin / fuel filters, spark plugs, brake fluid, coolant, transmission / DSG / Haldex / diff fluids, timing belt (belt-driven engines only), and the periodic inspections in the maker's schedule. Do NOT list faults, repairs or inspection findings (e.g. washer pumps, sensors, leaks, rust, worn parts) — those are not part of this list.
-2. Use the maker's intervals for this make / model / engine where known (e.g. VW/Audi DSG fluid 60,000 km, Haldex 60,000 km, brake fluid every 2 years). Otherwise use these NZ defaults: oil & filter 10,000 km or 12 months; brake fluid 2 years; coolant 60,000 km or 3–5 years; spark plugs 40,000–100,000 km by type; transmission fluid 60,000 km or 4 years; timing belt 100,000 km or 5 years.
-3. Read the service history carefully. A service done within its interval is "good" — never mark it due unless the interval has genuinely been exceeded. km_since_last = current km − km at last service.
-4. Use the estimated annual mileage for time-to-next-service. With low annual mileage, use km progress as the main signal; only use time if the maker specifies a time interval (e.g. brake fluid, oil 12 months) and it has passed.
-5. Skip items that don't apply (EVs/PHEVs, chain-driven engines have no timing belt).
-6. Entries starting "Pre-purchase inspection" are inspections, not services: they never count as a service being done.
-7. Return 3–6 items, most urgent first.
+Your job: list the SCHEDULED MAINTENANCE for this ${resolvedMake || 'vehicle'} from the manufacturer's service schedule for this model and engine, and find each one in the numbered service history. Do NOT judge whether anything is due or overdue: that is worked out separately.
+1. Scheduled maintenance only: engine oil & filter, air / cabin / fuel filters, spark plugs, brake fluid, coolant, transmission / DSG / Haldex / diff fluids, timing belt (belt-driven engines only). Do NOT list faults, repairs or inspection findings.
+2. Use the maker's intervals for this make / model / engine where known (e.g. VW/Audi DSG fluid 60,000 km, Haldex 60,000 km, brake fluid every 2 years). Otherwise use these NZ defaults: oil & filter 10,000 km or 12 months; brake fluid 24 months; coolant 60,000 km or 60 months; spark plugs 40,000-100,000 km by type; transmission fluid 60,000 km; timing belt 100,000 km or 60 months. Give intervalMonths only where the schedule has a time limit, otherwise null.
+3. "record" is the number of the MOST RECENT history entry that says this exact service was done, or null if none does. Never guess: if the history doesn't mention it, record is null. An entry that only says "service" (or "Standard Service", "Gold Service") counts for engine oil & filter only. Entries starting "Pre-purchase inspection" never count. An entry that only recommends the work doesn't count.
+4. Skip items that don't apply (EVs have no engine oil or plugs, chain-driven engines have no timing belt).
+5. Return 4-6 items.
 
-Severity:
-  "good"    = confirmed recently done, clearly within interval
-  "due"     = approaching interval (within ~15% of km interval, or time due AND km confirms it)
-  "overdue" = interval genuinely exceeded by km or time
-  "info"    = not applicable to this vehicle, or general advisory
+"title" is the service name only (max 5 words), e.g. "Engine oil & filter", "Brake fluid", "Spark plugs", "Coolant flush", "DSG fluid", "Timing belt".
 
-Writing style: "title" is the service name only (max 5 words), e.g. "Engine oil & filter", "Brake fluid", "Spark plugs", "Coolant flush", "DSG fluid", "Timing belt". "detail" is ONE short plain sentence (max 16 words) with the schedule and history fact — e.g. "Last done at 82,000 km; due every 15,000 km." or "No record on file; due every 2 years." No advice, no "Recommend…".
-
-Return ONLY valid JSON (no markdown): {"insights":[{"title":"short label","detail":"one short sentence","severity":"good|due|overdue|info"}]}`;
+Return ONLY valid JSON (no markdown): {"items":[{"title":"...","record":3,"intervalKm":10000,"intervalMonths":12}]}`;
 
     const raw = await callClaudeChat([{ role: 'user', content: prompt }], 800, true, false);
-    const text = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/,'').trim();
     let parsed: any = {};
-    try { parsed = JSON.parse(text); } catch { return res.status(422).json({ error: 'Could not parse insights', raw: text.slice(0, 200) }); }
-    const insights = Array.isArray(parsed.insights) ? parsed.insights : [];
+    try { parsed = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); } catch { return res.status(422).json({ error: 'Could not parse insights', raw: raw.slice(0, 200) }); }
+    const num = (v: any, lo: number, hi: number) => { const n = Number(v); return v != null && Number.isFinite(n) && n >= lo && n <= hi ? Math.round(n) : null; };
+    const rank = (i: ServiceInsight) => i.noRecord ? 3 : ({ overdue: 0, due: 1, info: 2, good: 4 } as Record<string, number>)[i.severity];
+    const insights = (Array.isArray(parsed.items) ? parsed.items : []).slice(0, 6)
+      .filter((i: any) => typeof i?.title === 'string' && i.title.trim())
+      .map((i: any) => serviceInsight({ title: i.title.trim().slice(0, 60), record: num(i.record, 1, history.length), intervalKm: num(i.intervalKm, 3000, 300000), intervalMonths: num(i.intervalMonths, 3, 180) }, history, km))
+      .sort((a: ServiceInsight, b: ServiceInsight) => rank(a) - rank(b));
+    if (!insights.length) return res.status(422).json({ error: 'Could not read the service schedule' });
     _aiInsightCache.set(cacheKey, { insights, hasHistory, ts: Date.now() });
     res.json({ insights, hasHistory });
   } catch (err: any) {

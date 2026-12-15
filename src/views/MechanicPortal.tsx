@@ -121,7 +121,7 @@ const VehicleHealthLookup: React.FC<{ mechanicId?: string }> = ({ mechanicId }) 
         <div className="space-y-4">
           {!hasHistory && (
             <Card className="p-4 border-amber-500/20 bg-amber-500/5 text-sm text-amber-400 font-medium">
-              No service history on file for this vehicle — insights are based on vehicle age and mileage estimates only. Encourage the customer to scan past receipts to improve accuracy.
+              No service history on file, so we can't say what's due. This is the maker's usual schedule. Ask the customer to add past receipts.
             </Card>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

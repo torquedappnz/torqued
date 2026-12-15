@@ -75,21 +75,24 @@ function summariseQuote(qi: any, isDiag: boolean): string {
   return isDiag ? 'Repair Quote' : 'Your Quote';
 }
 
-type HealthInsight = { title: string; detail: string; severity: 'good' | 'due' | 'overdue' | 'info' };
+type HealthInsight = { title: string; detail: string; severity: 'good' | 'due' | 'overdue' | 'info'; noRecord?: boolean };
 // localStorage-backed AI insights cache — persists across page refreshes.
 // Only invalidated when historyVersion increments (history add/edit/delete).
-const HEALTH_CACHE_PREFIX = 'torqued_health:';
+const HEALTH_CACHE_PREFIX = 'torqued_health:v2:';
+const HEALTH_CACHE_MS = 24 * 60 * 60 * 1000;   // things fall due over time, and workshops add records
+// Answers saved by the old version could call a service overdue with nothing on file.
+try { Object.keys(localStorage).filter(k => k.startsWith('torqued_health:') && !k.startsWith(HEALTH_CACHE_PREFIX)).forEach(k => localStorage.removeItem(k)); } catch { /* storage blocked */ }
 function readHealthCache(key: string): { insights: HealthInsight[]; hasHistory: boolean } | null {
   try {
     const raw = localStorage.getItem(HEALTH_CACHE_PREFIX + key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed?.insights)) return parsed;
+    if (Array.isArray(parsed?.insights) && Date.now() - (parsed.ts || 0) < HEALTH_CACHE_MS) return parsed;
   } catch {}
   return null;
 }
 function writeHealthCache(key: string, data: { insights: HealthInsight[]; hasHistory: boolean }) {
-  try { localStorage.setItem(HEALTH_CACHE_PREFIX + key, JSON.stringify(data)); } catch {}
+  try { localStorage.setItem(HEALTH_CACHE_PREFIX + key, JSON.stringify({ ...data, ts: Date.now() })); } catch {}
 }
 // Purge stale cache keys for a rego when a new version is written
 function pruneHealthCache(rego: string, currentVersion: number) {
@@ -107,8 +110,14 @@ function shortInsight(detail: any): string {
   const first = (d.split(/(?<=[.!?])\s+/).find(x => !/^recommend/i.test(x)) || d).trim();
   return first.length > 140 ? first.slice(0, 137).replace(/\s+\S*$/, '') + '…' : first;
 }
-function insightPill(severity: string): { t: string; c: string } {
-  return severity === 'overdue' ? { t: 'Overdue', c: 'bg-torqued-red/10 text-torqued-red border-torqued-red/30' }
+// The "No record" label already says it, so the line only gives the interval.
+function insightDetail(i: HealthInsight): string {
+  const d = shortInsight(i.detail);
+  return i.noRecord ? d.replace(/^No record on file; u/, 'U') : d;
+}
+function insightPill(severity: string, noRecord?: boolean): { t: string; c: string } {
+  return noRecord ? { t: 'No record', c: 'bg-background text-muted border-border' }
+    : severity === 'overdue' ? { t: 'Overdue', c: 'bg-torqued-red/10 text-torqued-red border-torqued-red/30' }
     : severity === 'due' ? { t: 'Due soon', c: 'bg-amber-500/10 text-amber-600 border-amber-500/30' }
     : severity === 'good' ? { t: 'Up to date', c: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30' }
     : { t: 'Note', c: 'bg-background text-muted border-border' };
@@ -4206,8 +4215,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     <div className="space-y-3 pt-4 border-t border-border">
                       <div className="flex items-start justify-between gap-3">
                         <div>
-                          <p className="text-lg font-bold text-foreground normal-case">Recommended for your {vehicle?.make || 'vehicle'}</p>
-                          <p className="text-sm text-muted">From {vehicle?.make ? `${vehicle.make}'s` : 'the'} service schedule{(mileage || vehicle?.mileage) ? ` at ${Number(String(mileage || vehicle?.mileage).replace(/[^\d]/g, '')).toLocaleString()} km` : ''} and your service history.</p>
+                          <p className="text-lg font-bold text-foreground normal-case">{healthHasHistory ? `Recommended for your ${vehicle?.make || 'vehicle'}` : `${vehicle?.make || 'Your car'}'s service schedule`}</p>
+                          <p className="text-sm text-muted">{!healthHasHistory ? "There's no service history on file, so we can't tell what's due. Add your records, or pick what you'd like done." : <>From {vehicle?.make ? `${vehicle.make}'s` : 'the'} service schedule{(mileage || vehicle?.mileage) ? ` at ${Number(String(mileage || vehicle?.mileage).replace(/[^\d]/g, '')).toLocaleString()} km` : ''} and your service history.</>}</p>
                         </div>
                         <button onClick={() => setShowHistorySheet(true)}
                           className="h-9 px-3.5 rounded-xl border border-border text-foreground text-sm font-semibold hover:border-foreground/30 transition-colors shrink-0">Service history</button>
@@ -4219,15 +4228,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           <p className="text-sm text-muted">Checking your service schedule…</p>
                         </div>
                       ) : (() => {
-                        const order: Record<string, number> = { overdue: 0, due: 1, info: 2, good: 3 };
-                        const rows = [...healthInsights].sort((x, y) => (order[x.severity] ?? 2) - (order[y.severity] ?? 2));
+                        const rows = healthInsights;
                         return (<>
                           <div className="bg-card border border-border rounded-3xl divide-y divide-border overflow-hidden">
                             {rows.map((insight, i) => {
                               const sid = insightToServiceId(insight.title);
                               const isAdded = sid ? selectedServices.includes(sid) : false;
-                              const pill = insightPill(insight.severity);
-                              const actionable = insight.severity === 'due' || insight.severity === 'overdue';
+                              const pill = insightPill(insight.severity, insight.noRecord);
+                              const actionable = insight.severity === 'due' || insight.severity === 'overdue' || insight.noRecord;
                               return (
                                 <div key={i} className="px-4 sm:px-5 py-4 flex items-start gap-3">
                                   <div className="min-w-0 flex-1 space-y-1">
@@ -4235,13 +4243,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                       <span className={cn('text-[11px] font-semibold px-2 py-0.5 rounded-md border shrink-0', pill.c)}>{pill.t}</span>
                                       <p className="text-sm font-semibold text-foreground leading-snug">{insight.title}</p>
                                     </div>
-                                    <p className="text-sm text-muted leading-snug">{shortInsight(insight.detail)}</p>
+                                    <p className="text-sm text-muted leading-snug">{insightDetail(insight)}</p>
                                   </div>
                                   {sid && actionable && (
                                     <button
                                       onClick={() => setSelectedServices(prev => isAdded ? prev.filter(s => s !== sid) : [...prev, sid])}
                                       className={cn('shrink-0 h-9 px-3.5 rounded-xl border text-sm font-semibold transition-colors',
-                                        isAdded ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600' : 'border-torqued-red/30 text-torqued-red hover:bg-torqued-red/5')}
+                                        isAdded ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600' : insight.noRecord ? 'border-border text-foreground hover:border-foreground/30' : 'border-torqued-red/30 text-torqued-red hover:bg-torqued-red/5')}
                                     >{isAdded ? '✓ Added' : 'Add'}</button>
                                   )}
                                 </div>
@@ -6462,13 +6470,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <div className="flex justify-between items-center gap-3">
                   <div>
                     <h3 className="text-2xl font-bold tracking-tight normal-case">Vehicle health</h3>
-                    {vehicle && <p className="text-sm text-muted mt-0.5">{vehicle.make}'s service schedule for your {vehicle.year} {vehicle.model}{vehicle.mileage ? ` at ${Number(vehicle.mileage).toLocaleString()} km` : ''}, checked against your service history.</p>}
+                    {vehicle && <p className="text-sm text-muted mt-0.5">{vehicle.make}'s service schedule for your {vehicle.year} {vehicle.model}{vehicle.mileage ? ` at ${Number(vehicle.mileage).toLocaleString()} km` : ''}{healthHasHistory ? ', checked against your service history' : ''}.</p>}
                   </div>
                   <div className="flex gap-2">
                     <input id="history-upload-input" type="file" accept="image/*,application/pdf" multiple className="hidden"
                       onChange={(e) => { handleMultiUpload(Array.from(e.target.files || [])); e.target.value = ''; }} />
                     <button
-                      className="h-9 px-3.5 rounded-xl border border-border text-foreground text-sm font-semibold hover:border-foreground/30 transition-colors"
+                      className="shrink-0 whitespace-nowrap h-9 px-3.5 rounded-xl border border-border text-foreground text-sm font-semibold hover:border-foreground/30 transition-colors"
                       onClick={() => setShowHistorySheet(true)}>
                       Service history
                     </button>
@@ -6492,25 +6500,27 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 ) : (
                   <div className="space-y-3">
                   {!healthHasHistory && (
-                    <Card className="p-4 border-amber-500/20 bg-amber-500/5">
-                      <p className="text-sm text-amber-400 font-medium">No service history on file for this vehicle — insights are estimated from vehicle age and mileage. <button onClick={() => setShowHistorySheet(true)} className="underline font-bold">Add a record</button> to improve accuracy.</p>
+                    <Card className="p-4 sm:p-5 bg-card border-border flex items-center justify-between gap-4 flex-wrap">
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="text-sm font-semibold text-foreground">We can't tell what's due yet</p>
+                        <p className="text-sm text-muted">There's no service history on file for this car. Add your records and we'll work it out. This is {vehicle.make}'s usual schedule.</p>
+                      </div>
+                      <button onClick={() => setShowHistorySheet(true)} className="h-9 px-3.5 rounded-xl bg-torqued-red text-white text-sm font-semibold hover:bg-red-700 transition-colors shrink-0">Add a record</button>
                     </Card>
                   )}
-                  {/* Sort: overdue → due → good/info. Actionable items first. */}
+                  {/* The server orders them: overdue, due soon, no record, up to date. */}
                   {(() => {
-                    const sevOrder = { overdue: 0, due: 1, good: 2, info: 3 };
-                    const sorted = [...healthInsights].sort((a, b) => (sevOrder[a.severity as keyof typeof sevOrder] ?? 3) - (sevOrder[b.severity as keyof typeof sevOrder] ?? 3));
+                    const sorted = healthInsights;
                     const LIMIT = 6;
                     const visible = showAllInsights ? sorted : sorted.slice(0, LIMIT);
                     return (
                       <>
                         <Card className="bg-card border-border rounded-3xl divide-y divide-border overflow-hidden">
                           {visible.map((insight, i) => {
-                            const isGood     = insight.severity === 'good';
-                            const isDue      = insight.severity === 'due';
+ const isDue      = insight.severity === 'due';
                             const isOverdue  = insight.severity === 'overdue';
-                            const short = shortInsight(insight.detail);
-                            const pill = insightPill(insight.severity);
+                            const short = insightDetail(insight);
+                            const pill = insightPill(insight.severity, insight.noRecord);
                             return (
                               <div key={i} className="px-4 sm:px-5 py-4 flex items-start gap-3">
                                 <div className="min-w-0 flex-1 space-y-1">
@@ -6520,7 +6530,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                   </div>
                                   <p className="text-sm text-muted leading-snug">{short}</p>
                                 </div>
-                                {(isDue || isOverdue) && (
+                                {(isDue || isOverdue || insight.noRecord) && (
                                   <button
                                     onClick={async () => {
                                       const sid = insightToServiceId(insight.title);
@@ -6530,7 +6540,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                       await loadVehicleByRego(vehicle.rego);
                                       setView('quote');
                                     }}
-                                    className="shrink-0 h-9 px-3.5 rounded-xl border border-torqued-red/30 text-sm font-semibold text-torqued-red hover:bg-torqued-red/5 transition-colors"
+                                    className={cn('shrink-0 h-9 px-3.5 rounded-xl border text-sm font-semibold transition-colors', insight.noRecord ? 'border-border text-foreground hover:border-foreground/30' : 'border-torqued-red/30 text-torqued-red hover:bg-torqued-red/5')}
                                   >Book</button>
                                 )}
                               </div>
