@@ -170,6 +170,8 @@ function localISO(d: Date): string {
   return `${y}-${m}-${dd}`;
 }
 
+const escHtml = (v: any) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
 function jobSummaryTitle(j: any): string {
   if ((j?.service_ids || []).includes('ppi')) return 'Pre-Purchase Inspection';
   const qi = j?.quote_items || j?.quoteItems;
@@ -911,6 +913,63 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     return { tone: 'amber', text: ps.terms.require === 'on_collection' ? `${formatCurrency(ps.balance)} due on or before collection` : `${formatCurrency(ps.balance)} balance due` };
   };
   const digitsOnly = (v: any) => String(v || '').replace(/\D/g, '');
+  // A job belongs in the diary (and the printed runsheet) once it has a date and isn't cancelled.
+  const isDiaryJob = (j: any) => !!j.date && j.status !== 'cancelled' && (
+    j.is_cold_quote ||
+    ['booked', 'accepted', 'in_progress', 'completed'].includes(j.status) || j.payment_status === 'confirmed');
+  // Printable one-day runsheet: every job for the day in time order, with what to collect and room to write.
+  const printRunsheet = (iso: string) => {
+    const jobs = allJobRows.filter((j: any) => isDiaryJob(j) && localISO(new Date(j.date)) === iso)
+      .sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    const dayTitle = new Date(iso + 'T00:00:00').toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    const crew = rosterShifts.filter(s => s.shift_date === iso).map(s => {
+      const name = rosterStaff.find(st => st.id === s.staff_id)?.name;
+      return name ? `${name} ${s.start_time.slice(0, 5)}–${s.end_time.slice(0, 5)}` : '';
+    }).filter(Boolean);
+    const rows = jobs.map((j: any) => {
+      const when = new Date(j.date).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' });
+      const who = j.customer_name && j.customer_name !== j.vehicle_rego ? j.customer_name : '';
+      const phone = j.customer_phone || j.phone || '';
+      const car = j.vehicle_label || [j.vehicle_year, j.vehicle_make, j.vehicle_model].filter(Boolean).join(' ');
+      const work = (j.service_ids || []).map((id: string) => SERVICES.find((x: any) => x.id === id)?.name || id).join(', ') || jobSummaryTitle(j);
+      const qi = j.quote_items || {};
+      const parts = (Array.isArray(qi.parts) ? qi.parts : []).filter((x: any) => x?.name).map((x: any) => String(x.name));
+      const desc = String(j.description || '').replace(/^\[EV Quote Request\]\s*/, '').trim();
+      const notes = [qi.notes, desc && desc !== qi.notes ? desc : ''].filter(Boolean).join(' — ');
+      const flag = paymentFlag(j);
+      const money = j.status === 'completed' && !flag ? 'Nothing owing' : flag ? flag.text : 'Paid / nothing owing';
+      return `<tr>
+        <td class="t">${escHtml(when)}<div class="s">${escHtml(CHANNEL_META[channelOf(j)].label)}${j.status === 'in_progress' ? ' · in progress' : j.status === 'completed' ? ' · done' : ''}</div></td>
+        <td><b>${escHtml(car || 'Vehicle not given')}</b>${j.vehicle_rego ? `<div class="rego">${escHtml(j.vehicle_rego)}</div>` : ''}<div class="s">${escHtml([who, phone].filter(Boolean).join(' · '))}</div></td>
+        <td>${escHtml(work)}${parts.length ? `<div class="s">Parts: ${escHtml(parts.join(', '))}</div>` : ''}${notes ? `<div class="s">${escHtml(notes)}</div>` : ''}</td>
+        <td class="m${flag?.tone === 'red' ? ' red' : ''}">${escHtml(money)}</td>
+        <td class="w"></td>
+        <td class="c"><span class="box"></span></td>
+      </tr>`;
+    }).join('');
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Runsheet — ${escHtml(dayTitle)}</title><style>
+      @page { size: A4 landscape; margin: 12mm }
+      body { font-family: Arial, Helvetica, sans-serif; color: #111; margin: 0 }
+      h1 { font-size: 20px; margin: 0 } .sub { color: #555; font-size: 12px; margin: 4px 0 12px }
+      table { border-collapse: collapse; width: 100% } th, td { border: 1px solid #bbb; padding: 7px 8px; font-size: 12px; vertical-align: top; text-align: left }
+      th { background: #f1f1f1; font-size: 10px; text-transform: uppercase; letter-spacing: .05em } tr { page-break-inside: avoid }
+      .t { white-space: nowrap; font-weight: bold; width: 70px } .s { color: #555; font-size: 10.5px; margin-top: 3px }
+      .rego { display: inline-block; border: 1px solid #111; border-radius: 3px; padding: 0 5px; margin-top: 3px; font-weight: bold; letter-spacing: .08em; font-size: 11px }
+      .m { width: 120px; font-size: 11px } .red { color: #b00020; font-weight: bold } .w { width: 150px; height: 46px } .c { width: 34px; text-align: center }
+      .box { display: inline-block; width: 16px; height: 16px; border: 1.5px solid #111 }
+      .empty { padding: 30px; text-align: center; color: #666 }
+    </style></head><body>
+      <h1>${escHtml(profileData.name || 'Workshop')} — Daily Runsheet</h1>
+      <div class="sub">${escHtml(dayTitle)} · ${jobs.length} job${jobs.length === 1 ? '' : 's'}${crew.length ? ` · On: ${escHtml(crew.join(', '))}` : ''}</div>
+      ${jobs.length ? `<table><thead><tr><th>Time</th><th>Vehicle / customer</th><th>Work</th><th>Collect</th><th>Tech notes</th><th>Done</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">Nothing booked for this day.</div>'}
+    </body></html>`;
+    const w = window.open('', '_blank');
+    if (!w) { alert('Your browser blocked the print window. Allow pop-ups for Torqued and try again.'); return; }
+    w.document.write(html);
+    w.document.close();
+    w.focus();
+    w.print();
+  };
   const customerForRow = (r: any) => ({ name: r?.customer_name && r.customer_name !== r.vehicle_rego ? r.customer_name : '', email: r?.email || r?.customer_email || '', phone: r?.customer_phone || r?.phone || '', regos: r?.vehicle_rego ? [r.vehicle_rego] : [] });
   const rowsForCustomer = (c: any) => allJobRows.filter((r: any) => {
     const em = String(r.email || r.customer_email || '').toLowerCase().trim();
@@ -1996,7 +2055,10 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 </div>
               ))}
             </div>
-            <Button variant="outline" fullWidth size="sm" className="border-border text-foreground hover:bg-background" onClick={() => setActiveTab('calendar')}>View Full Calendar</Button>
+            <div className="flex gap-2">
+              <Button variant="outline" fullWidth size="sm" className="border-border text-foreground hover:bg-background" onClick={() => printRunsheet(localISO(new Date()))}>🖨 Print today's runsheet</Button>
+              <Button variant="outline" fullWidth size="sm" className="border-border text-foreground hover:bg-background" onClick={() => setActiveTab('calendar')}>View Full Calendar</Button>
+            </div>
           </Card>
         </div>
       </div>
@@ -2895,9 +2957,6 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     // ONE diary for every channel: online (Torqued marketplace) bookings, phone
     // bookings and walk-ins. Online requests show once booked/paid; phone and
     // walk-in jobs show as soon as they have a date (they usually pay in store).
-    const isDiaryJob = (j: any) => !!j.date && j.status !== 'cancelled' && (
-      j.is_cold_quote ||
-      ['booked', 'accepted', 'in_progress', 'completed'].includes(j.status) || j.payment_status === 'confirmed');
     const confirmedJobs = allJobRows.filter(isDiaryJob);
     const jobsOnDate = (iso: string) => confirmedJobs.filter((j: any) => localISO(new Date(j.date)) === iso);
     const jobLabel = (j: any) => j.vehicle_label || j.vehicle_rego || j.customer_name || 'Job';
@@ -3260,7 +3319,10 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <h3 className="text-xl font-bold uppercase tracking-tight text-foreground">{new Date(calendarDayDate + 'T00:00:00').toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</h3>
                 <button onClick={() => shiftDate(1)} className="p-2 hover:bg-card rounded-full text-foreground"><ChevronRight size={20} /></button>
              </div>
-             <Button variant="outline" size="sm" className="border-border text-foreground" onClick={() => setCalendarDayDate(localISO(new Date()))}>Today</Button>
+             <div className="flex items-center gap-2">
+               <Button variant="outline" size="sm" className="border-border text-foreground" onClick={() => printRunsheet(calendarDayDate)}>🖨 Print runsheet</Button>
+               <Button variant="outline" size="sm" className="border-border text-foreground" onClick={() => setCalendarDayDate(localISO(new Date()))}>Today</Button>
+             </div>
           </div>
           {/* Summary strip */}
           <div className="grid grid-cols-3 gap-3">
