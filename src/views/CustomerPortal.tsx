@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Search, MapPin, ChevronRight, Info, Lock, CheckCircle2, Star, Calendar, CreditCard, Car, History, Wrench, AlertTriangle, Plus, Edit2, ArrowLeft, Clock, Sun, Moon, Monitor, Download, Ticket, Mail, Send, Smartphone, X, Upload, Sparkles, Camera, Settings, Trash2, Repeat } from 'lucide-react';
+import { KeyRound, Search, MapPin, ChevronRight, Info, Lock, CheckCircle2, Star, Calendar, CreditCard, Car, History, Wrench, AlertTriangle, Plus, Edit2, ArrowLeft, Clock, Sun, Moon, Monitor, Download, Ticket, Mail, Send, Smartphone, X, Upload, Sparkles, Camera, Settings, Trash2, Repeat } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { Logo } from '../components/Logo';
 import { Button } from '../components/Button';
@@ -13,7 +13,9 @@ import { useTheme } from '../context/ThemeContext';
 
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../lib/supabase';
-import { authPasskey, registerPasskey, passkeysSupported, hasPasskey } from '../lib/passkey';
+import { ConcernAdvisor, concernForWorkshop, parseFaultCodes } from '../components/ConcernAdvisor';
+import { cityFromCoords, cityFromText } from '../lib/nzCities';
+import { authPasskey, registerPasskey, passkeysSupported, hasPasskey, listPasskeys, deletePasskey, describePasskey } from '../lib/passkey';
 
 const BRAND_LOGOS: Record<string, string> = {
   volkswagen: 'https://upload.wikimedia.org/wikipedia/commons/thumb/6/6d/Volkswagen_logo_2019.svg/120px-Volkswagen_logo_2019.svg.png',
@@ -73,21 +75,24 @@ function summariseQuote(qi: any, isDiag: boolean): string {
   return isDiag ? 'Repair Quote' : 'Your Quote';
 }
 
-type HealthInsight = { title: string; detail: string; severity: 'good' | 'due' | 'overdue' | 'info' };
+type HealthInsight = { title: string; detail: string; severity: 'good' | 'due' | 'overdue' | 'info'; noRecord?: boolean };
 // localStorage-backed AI insights cache — persists across page refreshes.
 // Only invalidated when historyVersion increments (history add/edit/delete).
-const HEALTH_CACHE_PREFIX = 'torqued_health:';
+const HEALTH_CACHE_PREFIX = 'torqued_health:v2:';
+const HEALTH_CACHE_MS = 24 * 60 * 60 * 1000;   // things fall due over time, and workshops add records
+// Answers saved by the old version could call a service overdue with nothing on file.
+try { Object.keys(localStorage).filter(k => k.startsWith('torqued_health:') && !k.startsWith(HEALTH_CACHE_PREFIX)).forEach(k => localStorage.removeItem(k)); } catch { /* storage blocked */ }
 function readHealthCache(key: string): { insights: HealthInsight[]; hasHistory: boolean } | null {
   try {
     const raw = localStorage.getItem(HEALTH_CACHE_PREFIX + key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed?.insights)) return parsed;
+    if (Array.isArray(parsed?.insights) && Date.now() - (parsed.ts || 0) < HEALTH_CACHE_MS) return parsed;
   } catch {}
   return null;
 }
 function writeHealthCache(key: string, data: { insights: HealthInsight[]; hasHistory: boolean }) {
-  try { localStorage.setItem(HEALTH_CACHE_PREFIX + key, JSON.stringify(data)); } catch {}
+  try { localStorage.setItem(HEALTH_CACHE_PREFIX + key, JSON.stringify({ ...data, ts: Date.now() })); } catch {}
 }
 // Purge stale cache keys for a rego when a new version is written
 function pruneHealthCache(rego: string, currentVersion: number) {
@@ -99,6 +104,25 @@ function pruneHealthCache(rego: string, currentVersion: number) {
 }
 
 // Map a health-insight title to a bookable SERVICES id (best-effort).
+// Vehicle health rows: a one-line description and a status tag.
+function shortInsight(detail: any): string {
+  const d = String(detail || '').replace(/\s+/g, ' ').trim();
+  const first = (d.split(/(?<=[.!?])\s+/).find(x => !/^recommend/i.test(x)) || d).trim();
+  return first.length > 140 ? first.slice(0, 137).replace(/\s+\S*$/, '') + '…' : first;
+}
+// The "No record" label already says it, so the line only gives the interval.
+function insightDetail(i: HealthInsight): string {
+  const d = shortInsight(i.detail);
+  return i.noRecord ? d.replace(/^No record on file; u/, 'U') : d;
+}
+function insightPill(severity: string, noRecord?: boolean): { t: string; c: string } {
+  return noRecord ? { t: 'No record', c: 'bg-background text-muted border-border' }
+    : severity === 'overdue' ? { t: 'Overdue', c: 'bg-torqued-red/10 text-torqued-red border-torqued-red/30' }
+    : severity === 'due' ? { t: 'Due soon', c: 'bg-amber-500/10 text-amber-600 border-amber-500/30' }
+    : severity === 'good' ? { t: 'Up to date', c: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30' }
+    : { t: 'Note', c: 'bg-background text-muted border-border' };
+}
+
 function insightToServiceId(title: string): string | null {
   const t = title.toLowerCase();
   if (t.includes('spark plug') || t.includes('ignition coil')) return 'spark_plugs';
@@ -131,6 +155,7 @@ interface ProfileViewProps {
   clearCustomerSession: () => void; logout: () => void;
   setView: (v: string) => void;
   onVehicleTransferred?: (rego: string) => void;
+  onEmailChanged?: (email: string, pkGrant: string | null) => void;
 }
 
 // ── EVQuoteRequest ────────────────────────────────────────────────────────────
@@ -288,7 +313,7 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
   const { userName, setUserName, customerEmail, customerOwnerId, location, setLocation, user, updateProfile,
     rego, vehicle, garageVehicles, passkeyCardState, setPasskeyCardState,
     mechanicAccess, accessLoading, loadMechanicAccess, revokeMechanicAccess,
-    clearCustomerSession, logout, onVehicleTransferred } = props;
+    clearCustomerSession, logout, onVehicleTransferred, onEmailChanged } = props;
 
   const [editName, setEditName] = React.useState(userName || '');
   const [editEmail, setEditEmail] = React.useState(customerEmail || '');
@@ -296,6 +321,7 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
   const [saving, setSaving] = React.useState(false);
   const [saved, setSaved] = React.useState(false);
   const [passkeys, setPasskeys] = React.useState<any[]>([]);
+  const customerCanAddPasskey = () => { try { const v = JSON.parse(localStorage.getItem('torqued_customer_session') || 'null'); return !!(v?.pkGrant && v?.email); } catch { return false; } };
   const [passkeysLoading, setPasskeysLoading] = React.useState(false);
   const [removingId, setRemovingId] = React.useState<string | null>(null);
   const [locating, setLocating] = React.useState(false);
@@ -326,32 +352,26 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
 
   React.useEffect(() => {
     if (!customerEmail) return;
+    if (!customerCanAddPasskey()) { setPasskeys([]); return; }
     setPasskeysLoading(true);
-    fetch(`/api/passkey/list?actorType=customer&ownerRef=${encodeURIComponent(customerEmail)}`)
-      .then(r => r.json()).then(d => setPasskeys(d.passkeys || [])).catch(() => {}).finally(() => setPasskeysLoading(false));
+    listPasskeys('customer').then(setPasskeys).catch(() => setPasskeys([])).finally(() => setPasskeysLoading(false));
   }, [customerEmail]);
 
   const removePasskey = async (id: string) => {
     if (!customerEmail) return;
     setRemovingId(id);
-    await fetch('/api/passkey/delete', { method: 'DELETE', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, actorType: 'customer', ownerRef: customerEmail }) });
-    setPasskeys(prev => prev.filter(p => p.id !== id));
+    try { await deletePasskey('customer', id); setPasskeys(prev => prev.filter(p => p.id !== id)); }
+    catch (e: any) { alert(e?.message || 'Could not remove the passkey.'); }
     setRemovingId(null);
   };
 
   const addPasskey = async () => {
-    const plate = (rego || vehicle?.rego || garageVehicles[0]?.rego || '').toUpperCase();
-    if (!plate) return;
+    if (!customerEmail) return;
     setPasskeyCardState('adding');
     try {
-      await registerPasskey('customer', customerEmail || plate);
+      await registerPasskey('customer', customerEmail, { displayName: userName || customerEmail });
       setPasskeyCardState('added');
-      // Re-fetch list
-      if (customerEmail) {
-        const d = await fetch(`/api/passkey/list?actorType=customer&ownerRef=${encodeURIComponent(customerEmail)}`).then(r => r.json());
-        setPasskeys(d.passkeys || []);
-      }
+      setPasskeys(await listPasskeys('customer'));
     } catch { setPasskeyCardState('error'); }
   };
 
@@ -360,16 +380,20 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
     setUserName(editName);
     setLocation(editLocation);
     let ok = false;
+    let problem = '';
     try {
       // Always prefer the admin-keyed server endpoint when we have an ownerId — it bypasses RLS
       // and is reliable regardless of Supabase auth session state.
       if (customerOwnerId || customerEmail) {
         const r = await fetch('/api/customer/save-profile', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-passkey-grant': (() => { try { return JSON.parse(localStorage.getItem('torqued_customer_session') || 'null')?.pkGrant || ''; } catch { return ''; } })() },
           body: JSON.stringify({ email: customerEmail, ownerId: customerOwnerId, name: editName, email_update: editEmail !== customerEmail ? editEmail : undefined, homeLocation: editLocation }),
         });
         const d = await r.json().catch(() => ({}));
         ok = d.ok === true;
+        problem = d.error || '';
+        // Stay signed in under the new email after a refresh.
+        if (ok && d.email) onEmailChanged?.(d.email, d.pkGrant || null);
       } else if (user) {
         await updateProfile({ name: editName, homeLocation: editLocation });
         ok = true;
@@ -380,7 +404,7 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } else {
-      alert('Could not save profile — please try again.');
+      alert(/already uses/.test(problem) ? problem : 'Could not save profile — please try again.');
     }
   };
 
@@ -438,7 +462,8 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
             <p className="text-[10px] font-black uppercase tracking-widest text-muted">Passkeys</p>
             <button
               onClick={addPasskey}
-              disabled={passkeyCardState === 'adding'}
+              disabled={passkeyCardState === 'adding' || !customerCanAddPasskey()}
+              title={!customerCanAddPasskey() ? 'Verify with an emailed code first' : undefined}
               className="text-[10px] font-black uppercase tracking-widest text-torqued-red hover:opacity-70 disabled:opacity-40 transition-all"
             >
               {passkeyCardState === 'adding' ? 'Adding…' : '+ Add Passkey'}
@@ -459,7 +484,7 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
                 <div key={pk.id} className="flex items-center justify-between p-3 bg-background border border-border rounded-xl">
                   <div className="space-y-0.5">
                     <p className="text-sm font-bold">🔑 {pk.device_name || 'Passkey'}</p>
-                    <p className="text-[10px] text-muted">Added {new Date(pk.created_at).toLocaleDateString('en-NZ')}</p>
+                    <p className="text-[10px] text-muted">{describePasskey(pk)}</p>
                   </div>
                   <button
                     onClick={() => removePasskey(pk.id)}
@@ -967,6 +992,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [showBatchReview, setShowBatchReview] = useState(false);
   const [isDiagnosticMode, setIsDiagnosticMode] = useState(false);
   const [diagnosticComment, setDiagnosticComment] = useState('');
+  const [diagLights, setDiagLights] = useState<string[]>([]);
+  const [diagCodes, setDiagCodes] = useState('');
   const [evQuoteConcern, setEvQuoteConcern] = useState('');
   const [brakeRotorCheckMode, setBrakeRotorCheckMode] = useState(false);
   const [isDiagnosticSimulatedComplete, setIsDiagnosticSimulatedComplete] = useState(false);
@@ -1017,10 +1044,81 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const SESSION_TTL = 48 * 60 * 60 * 1000;
   const [customerVerifiedAt, setCustomerVerifiedAt] = useState<number | null>(null);
   const garageUnlocked = customerVerifiedAt != null && (Date.now() - customerVerifiedAt) < SESSION_TTL;
-  const persistCustomerSession = (s: { ownerId: string | null; email: string; rego: string; vehicles: any[] }) => {
+  const readCustomerSession = (): any | null => { try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch { return null; } };
+  // If the browser's storage is full the session wouldn't save, and the next refresh would
+  // sign the customer out — so make room by dropping the cached health insights.
+  const writeCustomerSession = (session: any) => {
+    const json = JSON.stringify(session);
+    try { localStorage.setItem(SESSION_KEY, json); return; } catch { /* storage full */ }
+    try {
+      Object.keys(localStorage).filter(k => k.startsWith(HEALTH_CACHE_PREFIX)).forEach(k => localStorage.removeItem(k));
+      localStorage.setItem(SESSION_KEY, json);
+    } catch { /* storage blocked (private window) */ }
+  };
+  // emptyConfirmed: the account really has no cars (last one removed, or the server said so).
+  // Otherwise an empty list never overwrites cars already saved for the same customer.
+  const persistCustomerSession = (s: { ownerId: string | null; email: string; rego: string; vehicles: any[]; pkGrant?: string | null; emptyConfirmed?: boolean }) => {
     const at = Date.now();
     setCustomerVerifiedAt(at);
-    try { localStorage.setItem(SESSION_KEY, JSON.stringify({ ...s, verifiedAt: at })); } catch {}
+    const { emptyConfirmed, ...next } = s;
+    const prev = readCustomerSession();
+    const same = !!prev && (next.ownerId ? prev.ownerId === next.ownerId : !prev.ownerId && (prev.email || '') === (next.email || ''));
+    const email = next.email || (same ? prev.email : '') || '';
+    writeCustomerSession({
+      ...next, email,
+      vehicles: !next.vehicles.length && !emptyConfirmed && same ? (prev.vehicles ?? []) : next.vehicles,
+      unsaved: same ? (prev.unsaved ?? []) : [],
+      // Keep the passkey grant from an earlier verification unless a new one was issued.
+      pkGrant: next.pkGrant || (prev?.email && prev.email === email ? prev.pkGrant : null) || null,
+      verifiedAt: at,
+    });
+  };
+  const customerOwnerIdRef = useRef<string | null>(null);
+  customerOwnerIdRef.current = customerOwnerId;
+  const customerEmailRef = useRef('');
+  customerEmailRef.current = customerEmail;
+  const garageVehiclesRef = useRef<Vehicle[]>([]);
+  garageVehiclesRef.current = garageVehicles;
+  // Whatever is in the garage survives a refresh, not just what was there at sign-in.
+  useEffect(() => {
+    if (!garageUnlocked || !garageVehicles.length) return;
+    const s = readCustomerSession();
+    if (s) writeCustomerSession({ ...s, vehicles: garageVehicles });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [garageVehicles, garageUnlocked]);
+  // Save a car to the account. If that fails (bad connection), remember it and retry on the next load.
+  const saveCarToAccount = async (ownerId: string, v: Vehicle): Promise<'saved' | 'taken' | 'failed'> => {
+    let result: 'saved' | 'taken' | 'failed' = 'failed';
+    try {
+      const r = await fetch('/api/customer/add-vehicle', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant }),
+      });
+      result = r.ok ? 'saved' : r.status === 409 ? 'taken' : 'failed';
+    } catch { /* offline */ }
+    const s = readCustomerSession();
+    if (s && s.ownerId === ownerId) {
+      const rest = (s.unsaved ?? []).filter((x: string) => x !== v.rego);
+      writeCustomerSession({ ...s, unsaved: result === 'failed' ? [...rest, v.rego] : rest });
+    }
+    // Someone else's car: fine to quote, but it isn't one of "My vehicles".
+    if (result === 'taken') setGarageVehicles(prev => prev.filter(g => g.rego !== v.rego));
+    return result;
+  };
+  // A customer can add a passkey once they've verified their email code (or used a passkey).
+  const customerCanAddPasskey = () => {
+    try { const v = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); return !!(v?.pkGrant && v?.email); } catch { return false; }
+  };
+  const [offerPasskey, setOfferPasskey] = useState<null | 'ask' | 'adding' | 'done' | 'error'>(null);
+  const [offerPasskeyMsg, setOfferPasskeyMsg] = useState<string | null>(null);
+  const addCustomerPasskey = async () => {
+    if (!customerEmail) return;
+    setOfferPasskey('adding'); setOfferPasskeyMsg(null);
+    try {
+      const r = await registerPasskey('customer', customerEmail, { displayName: userName || customerEmail });
+      setOfferPasskey('done');
+      setOfferPasskeyMsg(r.alreadyRegistered ? 'This device already has your passkey — you\'re all set.' : r.synced ? 'Passkey saved and synced to your other devices.' : 'Passkey saved on this device.');
+    } catch (e: any) { setOfferPasskey('error'); setOfferPasskeyMsg(e?.message || 'Could not add a passkey.'); }
   };
   const clearCustomerSession = () => {
     setCustomerVerifiedAt(null); setCustomerOwnerId(null); setCustomerEmail(''); setGarageVehicles([]);
@@ -1078,11 +1176,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [quoteFallbackCategoryId, setQuoteFallbackCategoryId] = useState<number | null>(null);
 
   const [mechanicsLoading, setMechanicsLoading] = useState(true);
+  const [approxCoords, setApproxCoords] = useState<{ lat: number; lng: number } | null>(null);
   useEffect(() => {
     fetch('/api/mechanics')
       .then(r => r.json())
       .then(d => {
         setRealMechanics((d.mechanics || []).map(mapMechanicRecord));
+        setApproxCoords(d.approx || null);
         setMechanicsLoading(false);
       })
       .catch(() => { setMechanicsLoading(false); });
@@ -1158,34 +1258,57 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       .sort((a, b) => (Number(!!b.isFeatured) - Number(!!a.isFeatured)) || (a.distance - b.distance));
   }, [realMechanics, customerCoords]);
 
-  // Per-mechanic estimated price for the mechanic-list step. Each workshop has its
-  // own labour_rate/shop_fee, so the headline "Est. Quote" must be re-priced per
-  // mechanic via the same endpoint (passing ?mechanic=<id>) rather than reusing one
-  // generic total for every card.
-  const [mechanicPrices, setMechanicPrices] = useState<Record<string, number>>({});
-  // Confirmed variant changed (picker OR auto-detect) → every cached card quote
-  // was priced against the wrong vehicle. Drop the cache so cards reprice.
-  useEffect(() => { setMechanicPrices({}); }, [vehicleModelSpec?.id]);
+  // Every workshop has its own labour rate and shop fee, so each one's full price list for this
+  // car is fetched once and totals are worked out from it — they always match what's ticked.
+  // Arrived on one workshop's own booking link → only that workshop's prices apply.
+  const [directBookProfile, setDirectBookProfile] = useState<Mechanic | null>(null);
+  const priceKey = vehicle?.rego ? `${vehicle.rego}|${vehicleModelSpec?.id || ''}` : '';
+  const [shopPrices, setShopPrices] = useState<{ key: string; byShop: Record<string, Record<string, number>> }>({ key: '', byShop: {} });
+  const shopPriceAsked = useRef<Set<string>>(new Set());
+  // The customer's city: shared location, then their saved home, then a guess from the connection.
+  const customerCity = (customerCoords && cityFromCoords(customerCoords.lat, customerCoords.lng)) || cityFromText(location) || (approxCoords && cityFromCoords(approxCoords.lat, approxCoords.lng)) || null;
+  const cityShops = useMemo(() => {
+    if (directBookProfile) return { city: null, shops: [directBookProfile] };
+    const inCity = customerCity ? mechanicsByDistance.filter(m => (cityFromCoords(m.latitude, m.longitude) || cityFromText(m.address)) === customerCity) : [];
+    return { city: inCity.length ? customerCity : null, shops: (inCity.length ? inCity : mechanicsByDistance).slice(0, 12) };
+  }, [mechanicsByDistance, customerCity, directBookProfile]);
   useEffect(() => {
-    if (!rego || mechanicsByDistance.length === 0 || selectedServices.length === 0) return;
-    let cancelled = false;
-    mechanicsByDistance.forEach(async (m) => {
-      if (!m.id || mechanicPrices[m.id] !== undefined) return;
+    if (!priceKey || step < 2) return;
+    // Step 2 needs the customer's city; the workshop list needs everyone on it.
+    (step >= 4 ? mechanicsByDistance : cityShops.shops).forEach(async (m) => {
+      const ask = `${priceKey}|${m.id}`;
+      if (!m.id || shopPriceAsked.current.has(ask)) return;
+      shopPriceAsked.current.add(ask);
       try {
-        const r = await fetch(`/api/fleet-prices?rego=${encodeURIComponent(rego)}&mechanic=${encodeURIComponent(m.id)}${vehicleModelSpec?.id ? `&vehicleModelId=${encodeURIComponent(vehicleModelSpec.id)}` : ''}`);
+        const r = await fetch(`/api/fleet-prices?rego=${encodeURIComponent(vehicle!.rego)}&mechanic=${encodeURIComponent(m.id)}${vehicleModelSpec?.id ? `&vehicleModelId=${encodeURIComponent(vehicleModelSpec.id)}` : ''}`);
+        if (!r.ok) throw new Error(String(r.status));
         const fp = await r.json();
-        if (cancelled) return;
-        // Each service's own .high already includes the workshop's shop fee where
-        // applicable (server-side) — do not add fp.shopFee again here.
-        let t = selectedServices.reduce((sum, id) => sum + (Number(fp?.prices?.[id]?.high) || 0), 0);
-        if (addWaterPump && waterPump && (selectedServices.includes('timing') || selectedServices.includes('timing_chain_full'))) {
-          t += Number(fp?.prices?.['thermostat_housing']?.high) || waterPump.high;
-        }
-        if (t > 0) setMechanicPrices(prev => ({ ...prev, [m.id]: t }));
-      } catch { /* keep the generic totalPrice fallback for this card */ }
+        // Each service's .high already includes the workshop's shop fee where it applies.
+        const list: Record<string, number> = {};
+        for (const [id, p] of Object.entries(fp?.prices ?? {}) as [string, any][]) if (Number(p?.high) > 0) list[id] = Number(p.high);
+        setShopPrices(prev => ({ key: priceKey, byShop: { ...(prev.key === priceKey ? prev.byShop : {}), [m.id]: list } }));
+      } catch { shopPriceAsked.current.delete(ask); /* that card keeps the general estimate */ }
     });
-    return () => { cancelled = true; };
-  }, [rego, mechanicsByDistance, selectedServices, addWaterPump, waterPump, vehicleModelSpec?.id, mechanicPrices]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [priceKey, step >= 2, step >= 4, mechanicsByDistance, cityShops]);
+  const shopPriceLists = shopPrices.key === priceKey ? shopPrices.byShop : {};
+  const shopDoes = (m: Mechanic, id: string) => !(id === 'wof' && (m as any).wofDisabled) && !(id === 'ppi' && (m as any).offersPpi === false);
+  // Cheapest price for one service at a workshop in the customer's city.
+  const fromPrice = (id: string): number | null => {
+    const prices = cityShops.shops.filter(m => shopDoes(m, id)).map(m => shopPriceLists[m.id]?.[id]).filter((n): n is number => n > 0);
+    return prices.length ? Math.min(...prices) : null;
+  };
+  const shopTotal = (m: Mechanic): number => {
+    const list = shopPriceLists[m.id];
+    if (!list) return 0;
+    let t = selectedServices.reduce((sum, id) => sum + (list[id] || 0), 0);
+    if (addWaterPump && waterPump && (selectedServices.includes('timing') || selectedServices.includes('timing_chain_full'))) t += list['thermostat_housing'] || waterPump.high;
+    return t;
+  };
+  const mechanicPrices: Record<string, number> = {};
+  for (const m of [...mechanicsByDistance, ...cityShops.shops]) { const t = shopTotal(m); if (t > 0) mechanicPrices[m.id] = t; }
+  // The cheapest single workshop for everything ticked — a total someone can actually book.
+  const cheapestShop = cityShops.shops.filter(m => mechanicPrices[m.id] && selectedServices.every(id => shopDoes(m, id))).sort((x, y) => mechanicPrices[x.id] - mechanicPrices[y.id])[0] || null;
 
   // "Learn more" expansion on a mechanic-list card — lazy-loads bio/phone (public
   // profile endpoint) and operating hours (availability endpoint) only once per
@@ -1251,7 +1374,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       const raw = localStorage.getItem(SESSION_KEY);
       if (!raw) return;
       const s = JSON.parse(raw);
-      if (s.verifiedAt && (Date.now() - s.verifiedAt) < SESSION_TTL) {
+      // A session with no account and no cars is a leftover from a bad sign-in: start clean.
+      const blank = !s.ownerId && !(Array.isArray(s.vehicles) && s.vehicles.length);
+      if (!blank && s.verifiedAt && (Date.now() - s.verifiedAt) < SESSION_TTL) {
         setCustomerVerifiedAt(s.verifiedAt);
         if (s.ownerId) setCustomerOwnerId(s.ownerId);
         if (s.email) setCustomerEmail(s.email);
@@ -1306,18 +1431,32 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       setActiveJobs(mapped);
     } catch { /* keep local jobs */ }
   };
-  // Sync vehicle list from server when garage unlocks — clears stale cached vehicles
+  // Sync the vehicle list from the server when the garage unlocks. The saved list only changes
+  // on a real answer: if the request fails, the cars already on screen stay put.
   useEffect(() => {
     if (!garageUnlocked || !customerOwnerId) return;
-    fetch(`/api/customer/vehicles?ownerId=${encodeURIComponent(customerOwnerId)}`)
-      .then(r => r.ok ? r.json() : null)
-      .then(d => {
-        if (d?.vehicles) {
-          const fresh = d.vehicles.map((r: any) => ({ id: r.rego, rego: r.rego, make: r.make, model: r.model, year: r.year, variant: r.variant ?? undefined, mileage: r.mileage ?? 0, thumbnail: r.thumbnail ?? undefined }));
-          setGarageVehicles(fresh);
-          persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: fresh[0]?.rego ?? '', vehicles: fresh });
-        }
-      }).catch(() => {});
+    const ownerId = customerOwnerId;
+    let cancelled = false;   // signed out (or switched account) before the answer arrived
+    (async () => {
+      const stored = readCustomerSession();
+      const unsaved: string[] = stored?.ownerId === ownerId ? (stored.unsaved ?? []) : [];
+      const stillUnsaved = new Set<string>();
+      for (const car of (stored?.vehicles ?? []).filter((v: any) => unsaved.includes(v.rego))) {
+        if (await saveCarToAccount(ownerId, car) === 'failed') stillUnsaved.add(car.rego);
+        if (cancelled) return;
+      }
+      const before = new Set(garageVehiclesRef.current.map(v => v.rego));
+      const r = await fetch(`/api/customer/vehicles?ownerId=${encodeURIComponent(ownerId)}`);
+      const d = r.ok ? await r.json() : null;
+      if (cancelled || !Array.isArray(d?.vehicles)) return;
+      const fresh: Vehicle[] = d.vehicles.map((v: any) => ({ id: v.rego, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant ?? undefined, mileage: v.mileage ?? 0, thumbnail: v.thumbnail ?? undefined }));
+      const onAccount = new Set(fresh.map(v => v.rego));
+      // Keep cars added while we were asking, and any that still couldn't be saved.
+      const merged = [...fresh, ...garageVehiclesRef.current.filter(v => !onAccount.has(v.rego) && (!before.has(v.rego) || stillUnsaved.has(v.rego)))];
+      setGarageVehicles(merged);
+      persistCustomerSession({ ownerId, email: customerEmailRef.current, rego: merged[0]?.rego ?? '', vehicles: merged, emptyConfirmed: true });
+    })().catch(() => {});
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [garageUnlocked, customerOwnerId]);
 
@@ -1412,7 +1551,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   // customer goes through the normal flow but the mechanic-choice step is
   // skipped entirely and every price/booking is locked to this one mechanic.
   const [directBookMechanicIdParam] = useState(() => new URLSearchParams(window.location.search).get('book'));
-  const [directBookProfile, setDirectBookProfile] = useState<Mechanic | null>(null);
   const [directBookConfirmed, setDirectBookConfirmed] = useState(false);
   const [directBookError, setDirectBookError] = useState(false);
   useEffect(() => {
@@ -1768,11 +1906,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         setGarageVehicles(r.vehicles.map((v: any) => ({ id: v.rego, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant ?? undefined, mileage: v.mileage ?? 0, thumbnail: v.thumbnail ?? undefined })));
       }
       setRego((r.rego || plate));
-      persistCustomerSession({ ownerId: r.ownerId ?? null, email: r.email ?? '', rego: r.rego || plate, vehicles: r.vehicles ?? [] });
+      persistCustomerSession({ ownerId: r.ownerId ?? null, email: r.email ?? '', rego: r.rego || plate, vehicles: r.vehicles ?? [], pkGrant: r.pkGrant ?? null });
+      setShowOTPModal(false); setOtpCode(''); setOtpVerificationError('');
       setView('dashboard');
       await loadVehicleByRego(r.rego || plate);
     } catch (e: any) {
-      setPasskeyError(e?.message?.toLowerCase().includes('passkey') ? 'No passkey on this device — use “Email me a verification code” above instead.' : (e?.message || 'Passkey sign-in failed — use the verification code instead.'));
+      setPasskeyError(e?.message || 'Passkey sign-in failed — use the emailed code instead.');
     } finally {
       setMagicVerifying(false);
     }
@@ -1786,17 +1925,15 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!plate) return;
     // Booking + payment proves ownership → grant a 48h garage session
     if (!garageUnlocked) {
-      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: plate, vehicles: garageVehicles });
+      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: plate, vehicles: garageVehicles.length ? garageVehicles : vehicle ? [vehicle] : [] });
     }
     if (pkPrompted || !passkeysSupported()) return;
     setPkPrompted(true);
     const t = setTimeout(async () => {
       try {
-        if (await hasPasskey('customer', customerEmail || plate)) return; // already has one
-        if (window.confirm('Booking confirmed! 🎉\n\nWant faster access next time? Create a passkey to sign in with passkey — no email link needed.')) {
-          await registerPasskey('customer', customerEmail || plate);
-          window.alert('Passkey created. Next time you enter your plate, just tap "Verify with passkey".');
-        }
+        if (!customerEmail || !customerCanAddPasskey()) return;   // needs a verified email first
+        if (await hasPasskey('customer', customerEmail)) return; // already has one
+        setOfferPasskey('ask');
       } catch { /* cancelled — magic link still works */ }
     }, 1200);
     return () => clearTimeout(t);
@@ -2193,6 +2330,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       .then(d => {
         if (d.name) setUserName(d.name);
         if (d.homeLocation) setLocation(d.homeLocation);
+        // The account is the truth for the email too (it may have been changed on another device).
+        if (d.email && d.email !== customerEmail) {
+          setCustomerEmail(d.email);
+          const s = readCustomerSession();
+          if (s?.ownerId === customerOwnerId) writeCustomerSession({ ...s, email: d.email, pkGrant: null });
+        }
       })
       .catch(() => {});
   }, [customerOwnerId, userProfile]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2292,6 +2435,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     return lines;
   };
 
+  // A diagnostic booking needs something to go on: words, a warning light or a fault code.
+  const diagHasConcern = !!diagnosticComment.trim() || diagLights.length > 0 || parseFaultCodes(diagCodes).length > 0;
   // Have the real per-vehicle prices arrived from /api/fleet-prices yet?
   const fleetPricesLoaded = Object.keys(fleetPricesRaw).length > 0;
   // A service that is offered but has no real instant price. We never invent a
@@ -2383,7 +2528,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       }
       // Unlock the garage: this sets customerVerifiedAt (→ garageUnlocked) and a 48h
       // session. Without it the gate just re-renders and the user "goes back a step".
-      persistCustomerSession({ ownerId: verifiedOwnerId, email: verifiedEmail, rego: formattedRego, vehicles: verifiedVehicles });
+      persistCustomerSession({ ownerId: verifiedOwnerId, email: verifiedEmail, rego: formattedRego, vehicles: verifiedVehicles, pkGrant: verifyData.pkGrant || null });
+      if (passkeysSupported() && verifiedEmail && verifyData.pkGrant && !(await hasPasskey('customer', verifiedEmail))) setOfferPasskey('ask');
     } catch {
       setOtpVerificationError('Verification failed. Please try again.');
       return;
@@ -2407,12 +2553,17 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     return new Date(dateStr).getTime() || 0;
   };
 
+  // Switching cars: answers still on their way for the previous car are ignored.
+  const carLoadRef = useRef(0);
   const loadVehicleByRego = async (rego: string) => {
+    const load = ++carLoadRef.current;
+    const current = () => carLoadRef.current === load;
     setManualHistory([]);
     try {
       const res = await fetch(`/api/vehicles/${rego}`);
       if (!res.ok) throw new Error('Vehicle not found');
       const data = await res.json();
+      if (!current()) return;
       const v: Vehicle = {
         id: data.rego,
         rego: data.rego,
@@ -2433,6 +2584,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         fetch(`/api/vehicles/lookup?make=${encodeURIComponent(data.make)}&model=${encodeURIComponent(data.model)}&year=${encodeURIComponent(data.year)}`)
           .then(r => r.ok ? r.json() : null)
           .then((d: any) => {
+            if (!current()) return;
             const results = d?.results ?? [];
             // Always keep the full candidate list, even when exactly one matched and
             // got auto-selected — otherwise clicking "change" later has nothing to
@@ -2458,9 +2610,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       setVehicleOilType(specs?.oil_type ?? null);
       // Fetch fleet prices in background and overlay onto vehiclePrices so the
       // Step 2 tally and Step 4 mechanic list reflect real parts_data midpoints.
-      fetch(`/api/fleet-prices?rego=${encodeURIComponent(rego)}${vehicleModelSpec?.id ? `&vehicleModelId=${encodeURIComponent(vehicleModelSpec.id)}` : ''}`)
+      // No variant here: the one in memory belongs to the car that was open before this one.
+      fetch(`/api/fleet-prices?rego=${encodeURIComponent(rego)}`)
         .then(r => r.json())
         .then((fp: any) => {
+          if (!current()) return;
           if (fp?.vehicleId) setFleetVehicleId(fp.vehicleId);
           if (fp?.timingDrive) setVehicleTimingDrive(fp.timingDrive as 'belt' | 'chain' | 'na');
           setWaterPumpRecommended(!!fp?.waterPumpRecommended);
@@ -2493,11 +2647,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       }
       // Ensure this car is in the garage list + auto-save to account if logged in
       setGarageVehicles(prev => prev.some(g => g.rego === v.rego) ? prev : [...prev, v]);
-      if (customerOwnerId) {
-        fetch('/api/customer/add-vehicle', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ownerId: customerOwnerId, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant }),
-        }).catch(() => {});
+      if (customerOwnerIdRef.current) {
+        saveCarToAccount(customerOwnerIdRef.current, v);
       } else if (user) {
         try { await registerVehicle(v); } catch {}
       }
@@ -2781,6 +2932,34 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                            : `Cancelled — ${out.refundPct}% refund issued${out.refundAmount ? ` ($${out.refundAmount.toFixed(2)})` : ''}.`);
     } finally { setJobBusy(null); }
   };
+
+  // Reschedule / Cancel buttons in the booking confirmation email land here:
+  // /customer?manage_booking=<id>&action=reschedule|cancel. The customer verifies first
+  // (passkey or emailed code), then the booking opens with the workshop's policy applied.
+  const [manageLink] = useState<{ id: string; action: 'reschedule' | 'cancel' } | null>(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const id = sp.get('manage_booking');
+      return id ? { id, action: sp.get('action') === 'cancel' ? 'cancel' : 'reschedule' } : null;
+    } catch { return null; }
+  });
+  const manageHandled = useRef(false);
+  useEffect(() => { if (manageLink) setView('dashboard'); }, []);   // show the garage (or its verify step)
+  useEffect(() => {
+    if (!manageLink || manageHandled.current || !garageUnlocked) return;
+    const job = activeJobs.find(j => j.id === manageLink.id);
+    if (!job) return;
+    manageHandled.current = true;
+    window.history.replaceState({}, document.title, window.location.pathname);
+    (async () => {
+      const r = String((job as any).vehicle_rego || job.vehicleId || '').toUpperCase();
+      setJobsView('active');
+      if (r && vehicle?.rego?.toUpperCase() !== r) await loadVehicleByRego(r);
+      if (manageLink.action === 'cancel') cancelJob(job);
+      else { setReschedJob(job.id); setReschedDate((job.date || '').slice(0, 10)); loadJobDetail(job); }
+      setTimeout(() => document.getElementById(`job-${job.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 500);
+    })();
+  }, [manageLink, garageUnlocked, activeJobs]);
 
   const saveReschedule = async (job: Job) => {
     if (!reschedDate) return;
@@ -3102,6 +3281,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     }
   };
 
+  // Sign-up, with anything we already know filled in.
+  const openNewCustomerForm = () => {
+    setNewCustomerName(prev => prev || userName || '');
+    setNewCustomerEmail(prev => prev || customerEmail || '');
+    setShowNewCustomerForm(true);
+  };
   const handleRegoLookup = async () => {
     if (!rego) return;
     const formattedRego = rego.toUpperCase().trim();
@@ -3111,6 +3296,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setReturningCustomerName(null);
 
     try {
+      // Signed in and it's one of their cars: go straight to it, no new code needed.
+      if (garageUnlocked && customerOwnerId && garageVehicles.some(v => v.rego === formattedRego)) {
+        await loadVehicleByRego(formattedRego);
+        return;
+      }
       const res = await fetch('/api/customer/check-plate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3152,7 +3342,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
           // If this customer is already verified, register the Carjam vehicle and load it
           if (customerOwnerId) {
-            const addRes = await fetch('/api/customer/manual-vehicle', {
+            const saved = await fetch('/api/customer/manual-vehicle', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -3164,10 +3354,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 ownerId: customerOwnerId,
               }),
             });
-            if (addRes.ok) {
-              await loadVehicleByRego(formattedRego);
-              return;
-            }
+            // Signed in: never ask them to create another account.
+            if (!saved.ok) { setPlateMatchError("We couldn't add this car just now. Please try again."); return; }
+            await loadVehicleByRego(formattedRego);
+            return;
           }
           // New customer — create vehicle record first (so register endpoint just sets owner_id)
           await fetch('/api/customer/manual-vehicle', {
@@ -3182,7 +3372,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               vehicleModelId: !Array.isArray(data.vehicleModelMatch) && data.vehicleModelMatch?.id ? data.vehicleModelMatch.id : null,
             }),
           });
-          setShowNewCustomerForm(true);
+          openNewCustomerForm();
           return;
         }
 
@@ -3193,12 +3383,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ownerId: customerOwnerId, rego: formattedRego }),
           });
-          if (addRes.ok) {
-            await loadVehicleByRego(formattedRego);
-            return;
-          }
+          if (!addRes.ok) { setPlateMatchError("We couldn't add this car just now. Please try again."); return; }
+          await loadVehicleByRego(formattedRego);
+          return;
         }
-        setShowNewCustomerForm(true);
+        openNewCustomerForm();
       } else {
         // Returning customer — 6-digit code emailed
         setReturningCustomerName(data.customerName);
@@ -3573,7 +3762,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       date: bookingDateTime || undefined,
       totalPrice: finalCalculatedPrice,
       depositPaid: undefined,
-      description: diagnosticComment?.trim() || faultCode || undefined,
+      description: (selectedServices.includes('diag_inspection') ? concernForWorkshop(diagnosticComment, diagLights, diagCodes) : diagnosticComment?.trim()) || faultCode || undefined,
     };
 
     if (isImmediatePayment) {
@@ -3792,7 +3981,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                               key={i}
                               onClick={() => {
                                 setVehicleModelSpec(opt);
-                                setMechanicPrices({}); // reprice per-mechanic quotes with the confirmed variant
                                 setShowSubmodelPicker(false);
                                 // Re-fetch fleet prices using the confirmed vehicle_models row
                                 if (opt.id) {
@@ -4022,61 +4210,55 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     </div>
                   )}
 
-                  {/* AI Recommendations inline — shown when health insights are available */}
+                  {/* Scheduled maintenance from the maker's schedule + mileage + service history */}
                   {(healthInsights.length > 0 || healthLoading) && garageUnlocked && (
                     <div className="space-y-3 pt-4 border-t border-border">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-xs font-black uppercase tracking-widest text-muted">Vehicle Health</p>
-                        <button
-                          onClick={() => setShowHistorySheet(true)}
-                          className="text-xs text-torqued-red font-bold hover:underline"
-                        >Review / Edit →</button>
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-lg font-bold text-foreground normal-case">{healthHasHistory ? `Recommended for your ${vehicle?.make || 'vehicle'}` : `${vehicle?.make || 'Your car'}'s service schedule`}</p>
+                          <p className="text-sm text-muted">{!healthHasHistory ? "There's no service history on file, so we can't tell what's due. Add your records, or pick what you'd like done." : <>From {vehicle?.make ? `${vehicle.make}'s` : 'the'} service schedule{(mileage || vehicle?.mileage) ? ` at ${Number(String(mileage || vehicle?.mileage).replace(/[^\d]/g, '')).toLocaleString()} km` : ''} and your service history.</>}</p>
+                        </div>
+                        <button onClick={() => setShowHistorySheet(true)}
+                          className="h-9 px-3.5 rounded-xl border border-border text-foreground text-sm font-semibold hover:border-foreground/30 transition-colors shrink-0">Service history</button>
                       </div>
 
-                      {/* AI insight cards */}
                       {healthLoading ? (
-                        <div className="flex items-center gap-3 py-3 px-3 bg-background rounded-xl border border-border">
+                        <div className="flex items-center gap-3 py-3 px-4 bg-card rounded-2xl border border-border">
                           <div className="w-4 h-4 border-2 border-torqued-red/30 border-t-torqued-red rounded-full animate-spin shrink-0" />
-                          <p className="text-xs text-muted font-bold">Analysing your vehicle history…</p>
+                          <p className="text-sm text-muted">Checking your service schedule…</p>
                         </div>
-                      ) : (
-                        <div className="space-y-2">
-                          {healthInsights.filter(ins => ins.severity !== 'good').map((insight, i) => {
-                            const sid = insightToServiceId(insight.title);
-                            const isAdded = sid ? selectedServices.includes(sid) : false;
-                            return (
-                              <div key={i} className={cn(
-                                "flex items-start gap-3 p-3 rounded-xl border",
-                                insight.severity === 'overdue' ? "border-torqued-red/30 bg-torqued-red/5" : "border-amber-500/20 bg-amber-500/5"
-                              )}>
-                                <div className="flex-1 min-w-0">
-                                  <p className={cn("text-xs font-bold", insight.severity === 'overdue' ? "text-torqued-red" : "text-amber-400")}>{insight.title}</p>
-                                  <p className="text-[10px] text-muted mt-0.5 leading-snug">{insight.detail}</p>
+                      ) : (() => {
+                        const rows = healthInsights;
+                        return (<>
+                          <div className="bg-card border border-border rounded-3xl divide-y divide-border overflow-hidden">
+                            {rows.map((insight, i) => {
+                              const sid = insightToServiceId(insight.title);
+                              const isAdded = sid ? selectedServices.includes(sid) : false;
+                              const pill = insightPill(insight.severity, insight.noRecord);
+                              const actionable = insight.severity === 'due' || insight.severity === 'overdue' || insight.noRecord;
+                              return (
+                                <div key={i} className="px-4 sm:px-5 py-4 flex items-start gap-3">
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className={cn('text-[11px] font-semibold px-2 py-0.5 rounded-md border shrink-0', pill.c)}>{pill.t}</span>
+                                      <p className="text-sm font-semibold text-foreground leading-snug">{insight.title}</p>
+                                    </div>
+                                    <p className="text-sm text-muted leading-snug">{insightDetail(insight)}</p>
+                                  </div>
+                                  {sid && actionable && (
+                                    <button
+                                      onClick={() => setSelectedServices(prev => isAdded ? prev.filter(s => s !== sid) : [...prev, sid])}
+                                      className={cn('shrink-0 h-9 px-3.5 rounded-xl border text-sm font-semibold transition-colors',
+                                        isAdded ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600' : insight.noRecord ? 'border-border text-foreground hover:border-foreground/30' : 'border-torqued-red/30 text-torqued-red hover:bg-torqued-red/5')}
+                                    >{isAdded ? '✓ Added' : 'Add'}</button>
+                                  )}
                                 </div>
-                                {sid && (
-                                  <button
-                                    onClick={() => setSelectedServices(prev => isAdded ? prev.filter(s => s !== sid) : [...prev, sid])}
-                                    className={cn(
-                                      "shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest transition-all",
-                                      isAdded ? "bg-emerald-500/20 text-emerald-400" : "bg-torqued-red text-white hover:bg-red-600"
-                                    )}
-                                  >
-                                    {isAdded ? '✓ Added' : '+ Add'}
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                          {selectedServices.length > 0 && (
-                            <button
-                              onClick={() => setStep(2)}
-                              className="w-full mt-1 py-2 text-xs font-black uppercase tracking-widest text-torqued-red border border-torqued-red/40 rounded-xl hover:bg-torqued-red/5 transition-all"
-                            >
-                              Review Work Order ({selectedServices.length} item{selectedServices.length !== 1 ? 's' : ''}) →
-                            </button>
-                          )}
-                        </div>
-                      )}
+                              );
+                            })}
+                          </div>
+                          <p className="text-xs text-muted">Generated by AI from your service records and may not be fully accurate.</p>
+                        </>);
+                      })()}
                     </div>
                   )}
 
@@ -4129,7 +4311,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     return (
                       <button key={i} onClick={() => {
                         setVehicleModelSpec(opt);
-                                setMechanicPrices({}); // reprice per-mechanic quotes with the confirmed variant
                         const regoParam = vehicle?.rego || rego;
                         if (opt.id) {
                           fetch(`/api/fleet-prices?rego=${encodeURIComponent(regoParam)}&vehicleModelId=${encodeURIComponent(opt.id)}`)
@@ -4180,6 +4361,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
             {quotePath === 'service' ? (
               <div className="space-y-6">
+                {cityShops.shops.length > 0 && (
+                  <p className="text-sm text-muted">
+                    {directBookProfile ? <>Prices at <span className="font-semibold text-foreground">{directBookProfile.name}</span>.</>
+                      : cityShops.city ? <>Prices from the lowest-priced Torqued workshop in <span className="font-semibold text-foreground">{cityShops.city}</span>.</>
+                      : customerCity ? <>No Torqued workshop in {customerCity} yet. Prices are the lowest across our workshops.</> : <>Prices are the lowest across Torqued workshops.</>}
+                    {!directBookProfile && !customerCoords && !locationAsked && <> <button type="button" onClick={requestLocation} className="font-semibold text-foreground underline underline-offset-2">{customerCity ? `Not in ${customerCity}?` : 'Use my location'}</button></>}
+                  </p>
+                )}
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
                   {SERVICES.filter(service => {
                     if (service.id === 'thermostat_housing') return false;
@@ -4214,7 +4403,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           <span className="text-2xl">{service.icon}</span>
                           <span className="text-xs font-bold uppercase tracking-tight leading-tight">{serviceDisplayName(service.id, service.name)}</span>
                           {fp
-                            ? <span className="text-[10px] text-muted">${fp.high}</span>
+                            ? <span className="text-xs text-muted tabular-nums">{directBookProfile ? '' : 'From '}${(fromPrice(service.id) ?? fp.high).toLocaleString()}</span>
                             : fleetPricesLoaded
                               ? <span className="text-[10px] text-amber-500 font-semibold">Quote · ~1 hr</span>
                               : null}
@@ -4261,7 +4450,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       {[
                         { heading: 'Structural / Body', items: ['Panel alignment & gaps', 'Paint overspray / filler (signs of prior repair)', 'Underbody rust (critical in NZ)', 'Chassis rail inspection', 'Boot / firewall / engine bay (accident repair signs)'] },
                         { heading: 'Drivetrain & Engine', items: ['Engine oil condition & level', 'Coolant condition & level', 'Brake fluid condition & level', 'Transmission fluid', 'Belts & hoses condition', 'Leaks (oil / coolant / power steering)', 'Cold start behaviour & idle quality', 'Transmission shift quality (auto / manual)', 'AWD / 4WD engagement (if applicable)'] },
-                        { heading: 'Brakes & Suspension', items: ['Brake pad thickness', 'Brake rotor thickness', 'Brake fluid moisture content', 'Shock absorber condition', 'Bushes, ball joints, wheel bearings, CV joints', 'Steering rack play & boots'] },
+                        { heading: 'Brakes & Suspension', items: ['Brake pad thickness', 'Brake rotor thickness', 'Shock absorber condition', 'Bushes, ball joints, wheel bearings, CV joints', 'Steering rack play & boots'] },
                         { heading: 'Tyres', items: ['Tread depth (front, rear & spare)', 'Tyre age (DOT code)', 'Uneven wear patterns (alignment / suspension)'] },
                         { heading: 'Electrical & Safety', items: ['All exterior & interior lights', '12V battery health (load test — excludes HV battery)', 'OBD-II live fault code scan', 'A/C & heating function', 'Windscreen wipers & washers'] },
                       ].map(section => (
@@ -4476,14 +4665,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         const fp = fleetPricesRaw[id];
                         const svc = SERVICES.find(s => s.id === id);
                         if (!svc) return null;
-                        const combinedPrice = (id === 'water_pump' && hasTH && fp)
-                          ? fp.high + (fleetPricesRaw['thermostat_housing']?.high ?? 0)
-                          : fp?.high;
+                        const best = cheapestShop ? shopPriceLists[cheapestShop.id] : null;
+                        const priceOf = (sid: string) => best?.[sid] ?? fleetPricesRaw[sid]?.high ?? 0;
+                        const combinedPrice = !fp ? undefined : id === 'water_pump' && hasTH ? priceOf('water_pump') + priceOf('thermostat_housing') : priceOf(id);
                         return (
                           <div key={id} className="flex justify-between text-xs text-muted">
                             <span>{id === 'water_pump' && hasTH ? 'Water Pump & Thermostat Housing' : serviceDisplayName(id, svc.name)}</span>
                             {combinedPrice
-                              ? <span>${combinedPrice}</span>
+                              ? <span className="tabular-nums">${combinedPrice.toLocaleString()}</span>
                               : <span className="text-amber-500">Precise quote · ~1 business hr</span>}
                           </div>
                         );
@@ -4492,7 +4681,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     {addWaterPump && waterPump && selectedServices.includes('timing') && (
                       <div className="flex justify-between text-xs text-orange-500">
                         <span>Water Pump &amp; Thermostat Housing</span>
-                        <span>${waterPump.high}</span>
+                        <span>${(cheapestShop && shopPriceLists[cheapestShop.id]?.['thermostat_housing']) || waterPump.high}</span>
                       </div>
                     )}
                     {evQuoteConcern.trim() && !showUnlistedQuote && (
@@ -4503,9 +4692,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     )}
                     <div className="flex justify-between items-center pt-2 border-t border-border">
                       <span className="text-xs font-bold uppercase text-muted">
-                        {selectedQuoteJobs.length > 0 && totalPrice > 0 ? 'Estimated Total (priced jobs)' : 'Estimated Total'}
+                        {selectedQuoteJobs.length > 0 && totalPrice > 0 ? 'Estimated total (priced jobs)' : 'Estimated total'}
                       </span>
-                      <span className="text-xl font-bold text-torqued-red">${totalPrice}</span>
+                      <span className="text-xl font-bold text-torqued-red tabular-nums">{cheapestShop && !directBookProfile && <span className="text-sm font-semibold text-muted">From </span>}${(cheapestShop ? mechanicPrices[cheapestShop.id] : totalPrice).toLocaleString()}</span>
                     </div>
                     {selectedQuoteJobs.length > 0 && (
                       <div className="flex items-start gap-2 pt-2 mt-1 border-t border-border/60">
@@ -4651,16 +4840,22 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       onChange={e => setDiagnosticComment(e.target.value)}
                       className={cn(
                         "w-full bg-background border rounded-xl px-4 py-3 outline-none focus:bg-card transition-all min-h-[100px] text-foreground",
-                        selectedServices.includes('diag_inspection') && !diagnosticComment.trim()
+                        selectedServices.includes('diag_inspection') && !diagHasConcern
                           ? "border-torqued-red/60 focus:border-torqued-red"
                           : "border-border focus:border-torqued-red/30"
                       )}
                       placeholder={selectedServices.includes('diag_inspection')
-                        ? `Describe your concern about your ${[vehicle?.make, vehicle?.model].filter(Boolean).join(' ') || 'vehicle'} here`
+                        ? `What is your ${[vehicle?.make, vehicle?.model].filter(Boolean).join(' ') || 'vehicle'} doing? When does it happen — cold starts, braking, at speed? Any noises, smells or leaks?`
                         : 'Anything else we should know?'}
                     />
-                    {selectedServices.includes('diag_inspection') && !diagnosticComment.trim() && (
-                      <p className="text-[10px] text-torqued-red">Required for diagnostic bookings — your mechanic reviews this before the inspection.</p>
+                    {selectedServices.includes('diag_inspection') && !diagHasConcern && (
+                      <p className="text-xs text-torqued-red">Tell us what's wrong, pick a warning light or add a fault code. Your mechanic reads this before the inspection.</p>
+                    )}
+                    {selectedServices.includes('diag_inspection') && (
+                      <div className="pt-2">
+                        <ConcernAdvisor concern={diagnosticComment} lights={diagLights} setLights={setDiagLights} codes={diagCodes} setCodes={setDiagCodes}
+                          vehicle={vehicle ? { make: vehicle.make, model: vehicle.model, year: vehicle.year, variant: vehicle.variant } : null} mileage={mileage} ownerId={customerOwnerId} />
+                      </div>
                     )}
                   </div>
                 )}
@@ -4668,7 +4863,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   <div className="flex gap-4">
                     <Button variant="outline" onClick={() => setStep(1)}>Back</Button>
                     <Button className="flex-1 bg-torqued-red" onClick={() => { lookupFleetQuote(); setStep(3); }}
-                      disabled={selectedServices.length === 0 || (selectedServices.includes('diag_inspection') && !diagnosticComment.trim())}>
+                      disabled={selectedServices.length === 0 || (selectedServices.includes('diag_inspection') && !diagHasConcern)}>
                       Continue →
                     </Button>
                   </div>
@@ -4987,37 +5182,35 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: idx * 0.1 }}
                 >
-                  <Card className="p-6 space-y-6 relative bg-card border-border shadow-md hover:shadow-xl transition-all group/card">
-                    {mechanic.isFeatured && (
-                      <div className="absolute top-0 right-0 bg-torqued-red text-white text-[10px] font-bold px-4 py-1.5 rounded-bl-2xl uppercase tracking-widest flex items-center gap-1.5 shadow-lg">
-                        <Star size={12} className="fill-current" /> Trusted Match
-                      </div>
-                    )}
+                  <Card className="p-5 sm:p-6 space-y-5 relative bg-card border-border rounded-3xl hover:border-torqued-red/30 transition-colors group/card">
                     <div className="flex flex-col sm:flex-row gap-6">
                       <div className="flex gap-4 flex-1 min-w-0">
                         <div className="relative">
-                          <img src={mechanic.logo} alt={mechanic.name} className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover ring-1 ring-border group-hover/card:ring-torqued-red/30 transition-all" />
+                          <img src={mechanic.logo} alt={mechanic.name} className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover ring-1 ring-border" />
                         </div>
                         <div className="flex-1 min-w-0 space-y-1">
-                          <h3 className="text-xl sm:text-2xl leading-tight tracking-tight font-black truncate">{mechanic.name}</h3>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h3 className="text-lg sm:text-xl leading-tight font-bold normal-case tracking-tight truncate">{mechanic.name}</h3>
+                            {mechanic.isFeatured && <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-torqued-red/10 text-torqued-red border-torqued-red/30"><Star size={11} className="fill-current" /> Trusted match</span>}
+                          </div>
                           {customerCoords && mechanic.latitude && mechanic.longitude && mechanic.distance < 900 && (
                             <div className="flex items-center gap-1.5 text-xs text-muted font-medium">
                               <MapPin size={12} className="text-torqued-red" />
                               <span>{mechanic.distance.toFixed(1)} km away</span>
                             </div>
                           )}
-                          <div className="flex items-center gap-1.5 mt-2">
-                            <Star size={12} className="text-yellow-400 fill-current" />
-                            <span className="text-sm font-bold">{mechanic.rating}</span>
-                            <span className="text-xs text-muted">({mechanic.reviews} reviews)</span>
+                          <div className="flex items-center gap-1.5 text-sm">
+                            <Star size={13} className="text-yellow-400 fill-current" />
+                            <span className="font-semibold">{mechanic.rating}</span>
+                            <span className="text-muted">({mechanic.reviews} review{mechanic.reviews === 1 ? '' : 's'})</span>
                           </div>
                         </div>
                       </div>
                       <div className="flex sm:flex-col justify-between sm:justify-center items-center sm:items-end gap-1.5 border-t sm:border-t-0 border-border pt-4 sm:pt-0 shrink-0">
-                        <p className="text-[10px] font-bold uppercase text-muted tracking-widest whitespace-nowrap">Est. Quote</p>
-                        <p className="text-2xl sm:text-3xl font-black text-torqued-red tracking-tight whitespace-nowrap">${(mechanicPrices[mechanic.id] ?? totalPrice).toLocaleString()}</p>
+                        <p className="text-xs font-semibold text-muted whitespace-nowrap">Estimated quote</p>
+                        <p className="text-2xl font-bold text-torqued-red tabular-nums whitespace-nowrap">${(mechanicPrices[mechanic.id] ?? totalPrice).toLocaleString()}</p>
                         {mechanic.labourRate ? (
-                          <p className="text-[10px] font-bold text-muted whitespace-nowrap">Labour rate: ${mechanic.labourRate}/hr</p>
+                          <p className="text-xs text-muted whitespace-nowrap">Labour ${mechanic.labourRate}/hr</p>
                         ) : null}
                       </div>
                     </div>
@@ -5027,14 +5220,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         href={mechanic.mapsUrl} 
                         target="_blank" 
                         rel="noopener noreferrer"
-                        className="flex items-center gap-3 p-4 bg-background border border-border rounded-2xl hover:bg-torqued-red/5 hover:border-torqued-red/20 transition-all group/loc"
+                        className="flex items-center gap-3 px-4 py-3 bg-background border border-border rounded-2xl hover:border-torqued-red/30 transition-colors group/loc"
                       >
-                        <div className="w-10 h-10 bg-card rounded-xl flex items-center justify-center border border-border shadow-sm group-hover/loc:bg-torqued-red group-hover/loc:text-white transition-all">
-                          <MapPin size={18} />
-                        </div>
-                        <div className="flex-1">
-                          <p className="text-[10px] font-bold uppercase text-muted leading-none mb-1.5 tracking-widest">Workshop Address</p>
-                          <p className="text-sm font-medium text-foreground truncate">{mechanic.address}</p>
+                        <MapPin size={18} className="text-muted group-hover/loc:text-torqued-red shrink-0" />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-sm text-foreground truncate">{mechanic.address}</p>
+                          <p className="text-xs text-muted">Open in Maps</p>
                         </div>
                         <ChevronRight size={18} className="text-muted group-hover/loc:text-torqued-red transition-all" />
                       </a>
@@ -5051,7 +5242,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                             )}
                             <div className="grid sm:grid-cols-2 gap-3">
                               <div>
-                                <p className="text-[10px] font-bold uppercase text-muted tracking-widest mb-1">Hours</p>
+                                <p className="text-xs font-semibold text-muted mb-1">Hours</p>
                                 {mechanicDetails[mechanic.id]?.slots?.length ? (
                                   <ul className="text-xs text-foreground space-y-0.5">
                                     {mechanicDetails[mechanic.id]!.slots.map(s => (
@@ -5063,7 +5254,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                 )}
                               </div>
                               <div>
-                                <p className="text-[10px] font-bold uppercase text-muted tracking-widest mb-1">Phone</p>
+                                <p className="text-xs font-semibold text-muted mb-1">Phone</p>
                                 <p className="text-xs text-foreground">{mechanicDetails[mechanic.id]?.phone || 'Not listed'}</p>
                               </div>
                             </div>
@@ -5073,13 +5264,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     )}
 
                     <div className="flex flex-col sm:flex-row items-center justify-between pt-4 border-t border-border gap-4">
-                      <div className="flex items-center gap-2 text-emerald-500 w-full sm:w-auto">
-                        <div className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse shadow-[0_0_8px_rgba(16,185,129,0.5)]" />
-                        <span className="text-xs font-bold uppercase tracking-widest">Next Available: {mechanic.nextAvailable}</span>
+                      <div className="flex items-center gap-2 w-full sm:w-auto text-sm">
+                        <span className="w-2 h-2 bg-emerald-500 rounded-full shrink-0" />
+                        <span className="text-muted">Next available <span className="font-semibold text-foreground">{String(mechanic.nextAvailable || '').replace(/^./, c => c.toLowerCase())}</span></span>
                       </div>
                       <div className="flex gap-2 w-full sm:w-auto">
-                        <Button variant="outline" size="sm" className="flex-1 sm:flex-initial border-border text-foreground hover:bg-card h-10 px-6 font-bold uppercase tracking-widest text-[10px]" onClick={() => toggleMechanicDetails(mechanic.id)}>{expandedMechanicId === mechanic.id ? 'Hide' : 'Learn more'}</Button>
-                        <Button size="sm" className="flex-[2] sm:flex-initial bg-torqued-red hover:bg-red-700 text-white h-10 px-8 font-bold uppercase tracking-widest text-[10px] shadow-lg shadow-torqued-red/20" onClick={() => chooseMechanic(mechanic)}>{selectedServices.includes('diag_inspection') ? 'Book Diagnostic' : 'Select & Schedule'}</Button>
+                        <Button variant="outline" size="sm" className="flex-1 sm:flex-initial border-border text-foreground hover:bg-background h-10 px-5 text-sm" onClick={() => toggleMechanicDetails(mechanic.id)}>{expandedMechanicId === mechanic.id ? 'Hide details' : 'Learn more'}</Button>
+                        <Button size="sm" className="flex-[2] sm:flex-initial bg-torqued-red hover:bg-red-700 text-white h-10 px-6 text-sm" onClick={() => chooseMechanic(mechanic)}>{selectedServices.includes('diag_inspection') ? 'Book diagnostic' : 'Choose & pick a time'}</Button>
                       </div>
                     </div>
                   </Card>
@@ -5323,14 +5514,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             </div>
 
             <div className="space-y-8">
-              <Card className="p-8 bg-card border-border shadow-xl space-y-8">
-                <div className="flex justify-between items-center border-b border-border pb-6">
-                  <span className="text-[10px] font-black uppercase text-muted tracking-widest">Vehicle</span>
-                  <span className="text-lg font-black text-foreground">{vehicle?.year} {vehicle?.make} {vehicle?.model}</span>
+              <Card className="p-5 sm:p-8 bg-card border-border rounded-3xl space-y-6">
+                <div className="flex justify-between items-center gap-4 border-b border-border pb-5">
+                  <span className="text-sm font-semibold text-muted">Vehicle</span>
+                  <span className="text-base sm:text-lg font-bold text-foreground text-right">{vehicle?.year} {vehicle?.make} {vehicle?.model}{vehicle?.rego ? <span className="text-muted font-semibold"> · {String(vehicle.rego).toUpperCase()}</span> : null}</span>
                 </div>
                 
                 <div className="space-y-4">
-                  <span className="text-[10px] font-black uppercase text-muted tracking-widest block">Job Breakdown</span>
+                  <span className="text-sm font-semibold text-muted block">Job breakdown</span>
                   {selectedServices.filter(id => !(id === 'thermostat_housing' && selectedServices.includes('water_pump'))).map(id => {
                     const service = SERVICES.find(s => s.id === id);
                     if (!service) return null;
@@ -5504,14 +5695,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   )}
                 </div>
 
-                <div className="flex justify-between items-center py-6 border-t border-b border-border">
-                  <span className="text-[10px] font-black uppercase text-muted tracking-widest">Total Estimate (incl. GST)</span>
+                <div className="flex justify-between items-center gap-4 py-5 border-t border-b border-border">
+                  <span className="text-sm font-semibold text-foreground">Total estimate <span className="font-normal text-muted">GST incl.</span></span>
                   {(selectedMechanic?.estimatedPrice || totalPrice) > 0
-                    ? <span className="text-4xl font-black text-torqued-red tracking-tighter">${selectedMechanic?.estimatedPrice || totalPrice}</span>
-                    : <span className="text-lg font-black text-muted">Confirmed by matched workshop</span>
+                    ? <span className="text-3xl font-bold text-torqued-red tabular-nums">${selectedMechanic?.estimatedPrice || totalPrice}</span>
+                    : <span className="text-base font-semibold text-muted">Confirmed by the workshop</span>
                   }
                 </div>
-                <p className="text-[10px] text-muted italic leading-relaxed">
+                <p className="text-xs text-muted leading-relaxed">
                   Estimates include a standard workshop fee (where applicable, shown per service above) covering freight, sundries, and consumables required to complete the service.
                 </p>
                 {isRepairFromDiagnostic && (
@@ -5888,7 +6079,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       // Remove from local state and persisted session regardless
       const updated = garageVehicles.filter(v => v.rego !== rego);
       setGarageVehicles(updated);
-      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: updated[0]?.rego ?? '', vehicles: updated });
+      persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: updated[0]?.rego ?? '', vehicles: updated, emptyConfirmed: true });
       if (vehicle?.rego === rego) setVehicle(null);
     } catch { alert('Could not remove vehicle — try again.'); }
     finally { setRemovingRego(null); }
@@ -5962,6 +6153,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         clearCustomerSession={clearCustomerSession}
         logout={logout}
         setView={setView}
+        onEmailChanged={(email, pkGrant) => {
+          setCustomerEmail(email);
+          const s = readCustomerSession();
+          if (s) writeCustomerSession({ ...s, email, pkGrant: pkGrant || null });
+        }}
         onVehicleTransferred={(r) => {
           setGarageVehicles(prev => prev.filter(v => v.rego !== r));
           if (vehicle?.rego === r) setVehicle(null);
@@ -5996,7 +6192,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   onClick={() => verifyWithPasskey(rego.toUpperCase().trim())}
                   className="w-full text-xs font-bold text-muted hover:text-foreground py-2 disabled:opacity-40"
                 >
-                  {magicVerifying ? 'Checking passkey…' : '🔑 Or sign in with a passkey'}
+                  {magicVerifying ? 'Waiting for your passkey…' : 'Or sign in with a passkey (Face ID, Touch ID or your phone)'}
                 </button>
               )}
               {passkeyError && <p className="text-xs text-torqued-red font-bold">{passkeyError}</p>}
@@ -6130,21 +6326,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   </Button>
 
                   {/* Passkey */}
-                  {passkeysSupported() && passkeyCardState !== 'added' && (
-                    <div className="border-t border-border pt-5 space-y-3">
-                      <p className="text-[10px] font-black uppercase text-muted tracking-widest">Security</p>
+                  {passkeysSupported() && customerEmail && (
+                    <div className="border-t border-border pt-5 space-y-2 font-raleway">
+                      <p className="text-xs font-semibold text-muted">Passkey</p>
                       <div className="flex items-center justify-between gap-4">
-                        <div>
-                          <p className="text-sm font-bold">🔑 Passkey (passkey)</p>
-                          <p className="text-xs text-muted mt-0.5">{passkeyCardState === 'error' ? 'Could not add — try again.' : 'Skip the email link next time.'}</p>
-                        </div>
-                        <Button size="sm" className="bg-torqued-red text-white shrink-0" disabled={passkeyCardState === 'adding'} onClick={async () => {
-                          const plate = (rego || vehicle?.rego || garageVehicles[0]?.rego || '').toUpperCase();
-                          if (!plate) return;
-                          setPasskeyCardState('adding');
-                          try { await registerPasskey('customer', customerEmail || plate); setPasskeyCardState('added'); }
-                          catch { setPasskeyCardState('error'); }
-                        }}>{passkeyCardState === 'adding' ? 'Adding…' : 'Add passkey'}</Button>
+                        <p className="text-xs text-muted">{customerCanAddPasskey() ? 'Sign in with Face ID, Touch ID or your phone — no code needed. Manage passkeys in Profile.' : 'Verify with an emailed code first, then add a passkey.'}</p>
+                        <Button size="sm" className="bg-torqued-red text-white shrink-0 normal-case tracking-normal" disabled={!customerCanAddPasskey()} onClick={() => setOfferPasskey('ask')}>Add passkey</Button>
                       </div>
                     </div>
                   )}
@@ -6282,16 +6469,16 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               <section className="space-y-4">
                 <div className="flex justify-between items-center gap-3">
                   <div>
-                    <h3 className="text-2xl font-bold tracking-tight">Vehicle Health</h3>
-                    {vehicle && <p className="text-xs text-muted mt-0.5">{vehicle.year} {vehicle.make} {vehicle.model}</p>}
+                    <h3 className="text-2xl font-bold tracking-tight normal-case">Vehicle health</h3>
+                    {vehicle && <p className="text-sm text-muted mt-0.5">{vehicle.make}'s service schedule for your {vehicle.year} {vehicle.model}{vehicle.mileage ? ` at ${Number(vehicle.mileage).toLocaleString()} km` : ''}{healthHasHistory ? ', checked against your service history' : ''}.</p>}
                   </div>
                   <div className="flex gap-2">
                     <input id="history-upload-input" type="file" accept="image/*,application/pdf" multiple className="hidden"
                       onChange={(e) => { handleMultiUpload(Array.from(e.target.files || [])); e.target.value = ''; }} />
                     <button
-                      className="flex items-center gap-1 px-3 py-1 rounded-lg border border-torqued-red/30 text-torqued-red text-[11px] font-bold hover:bg-torqued-red/5 transition-colors"
+                      className="shrink-0 whitespace-nowrap h-9 px-3.5 rounded-xl border border-border text-foreground text-sm font-semibold hover:border-foreground/30 transition-colors"
                       onClick={() => setShowHistorySheet(true)}>
-                      Review / Edit
+                      Service history
                     </button>
                   </div>
                 </div>
@@ -6313,53 +6500,37 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 ) : (
                   <div className="space-y-3">
                   {!healthHasHistory && (
-                    <Card className="p-4 border-amber-500/20 bg-amber-500/5">
-                      <p className="text-sm text-amber-400 font-medium">No service history on file for this vehicle — insights are estimated from vehicle age and mileage. <button onClick={() => setShowHistorySheet(true)} className="underline font-bold">Add a record</button> to improve accuracy.</p>
+                    <Card className="p-4 sm:p-5 bg-card border-border flex items-center justify-between gap-4 flex-wrap">
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="text-sm font-semibold text-foreground">We can't tell what's due yet</p>
+                        <p className="text-sm text-muted">There's no service history on file for this car. Add your records and we'll work it out. This is {vehicle.make}'s usual schedule.</p>
+                      </div>
+                      <button onClick={() => setShowHistorySheet(true)} className="h-9 px-3.5 rounded-xl bg-torqued-red text-white text-sm font-semibold hover:bg-red-700 transition-colors shrink-0">Add a record</button>
                     </Card>
                   )}
-                  {/* Sort: overdue → due → good/info. Actionable items first. */}
+                  {/* The server orders them: overdue, due soon, no record, up to date. */}
                   {(() => {
-                    const sevOrder = { overdue: 0, due: 1, good: 2, info: 3 };
-                    const sorted = [...healthInsights].sort((a, b) => (sevOrder[a.severity as keyof typeof sevOrder] ?? 3) - (sevOrder[b.severity as keyof typeof sevOrder] ?? 3));
+                    const sorted = healthInsights;
                     const LIMIT = 6;
                     const visible = showAllInsights ? sorted : sorted.slice(0, LIMIT);
                     return (
                       <>
-                        <div className="space-y-3">
+                        <Card className="bg-card border-border rounded-3xl divide-y divide-border overflow-hidden">
                           {visible.map((insight, i) => {
-                            const isGood     = insight.severity === 'good';
-                            const isDue      = insight.severity === 'due';
+ const isDue      = insight.severity === 'due';
                             const isOverdue  = insight.severity === 'overdue';
+                            const short = insightDetail(insight);
+                            const pill = insightPill(insight.severity, insight.noRecord);
                             return (
-                              <Card
-                                key={i}
-                                className={cn(
-                                  "p-4 flex items-start gap-3 border transition-all",
-                                  isGood    && "border-emerald-500/20 bg-emerald-500/5",
-                                  isDue     && "border-amber-500/20 bg-amber-500/5",
-                                  isOverdue && "border-torqued-red/30 bg-torqued-red/5",
-                                  !isGood && !isDue && !isOverdue && "border-border bg-card"
-                                )}
-                              >
-                                <div className={cn(
-                                  "w-8 h-8 rounded-xl flex items-center justify-center shrink-0 text-base",
-                                  isGood    && "bg-emerald-500/15",
-                                  isDue     && "bg-amber-500/15",
-                                  isOverdue && "bg-torqued-red/15",
-                                  !isGood && !isDue && !isOverdue && "bg-card"
-                                )}>
-                                  {isGood ? '✓' : isOverdue ? '⚠' : isDue ? '🔔' : 'ℹ'}
+                              <div key={i} className="px-4 sm:px-5 py-4 flex items-start gap-3">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className={cn('text-[11px] font-semibold px-2 py-0.5 rounded-md border shrink-0', pill.c)}>{pill.t}</span>
+                                    <p className="text-sm font-semibold text-foreground leading-snug">{insight.title}</p>
+                                  </div>
+                                  <p className="text-sm text-muted leading-snug">{short}</p>
                                 </div>
-                                <div className="min-w-0 flex-1">
-                                  <p className={cn(
-                                    "text-sm font-bold leading-tight",
-                                    isGood    && "text-emerald-400",
-                                    isDue     && "text-amber-400",
-                                    isOverdue && "text-torqued-red",
-                                  )}>{insight.title}</p>
-                                  <p className="text-xs text-muted mt-0.5 leading-snug">{insight.detail}</p>
-                                </div>
-                                {(isDue || isOverdue) && (
+                                {(isDue || isOverdue || insight.noRecord) && (
                                   <button
                                     onClick={async () => {
                                       const sid = insightToServiceId(insight.title);
@@ -6369,13 +6540,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                       await loadVehicleByRego(vehicle.rego);
                                       setView('quote');
                                     }}
-                                    className="shrink-0 text-[10px] font-black uppercase tracking-widest text-torqued-red hover:underline"
-                                  >Book →</button>
+                                    className={cn('shrink-0 h-9 px-3.5 rounded-xl border text-sm font-semibold transition-colors', insight.noRecord ? 'border-border text-foreground hover:border-foreground/30' : 'border-torqued-red/30 text-torqued-red hover:bg-torqued-red/5')}
+                                  >Book</button>
                                 )}
-                              </Card>
+                              </div>
                             );
                           })}
-                        </div>
+                        </Card>
                         {sorted.length > LIMIT && (
                           <button
                             onClick={() => setShowAllInsights(v => !v)}
@@ -6529,7 +6700,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               <Card className="p-12 text-center text-muted italic bg-card border-border">{jobsView === 'past' ? 'No completed jobs yet.' : 'No upcoming jobs. Book a service to see it here.'}</Card>
             ) : (
               visibleJobs.map(job => (
-                <Card key={job.id} className="p-6 space-y-6 bg-card border-border">
+                <Card key={job.id} id={`job-${job.id}`} className="p-6 space-y-6 bg-card border-border scroll-mt-24">
                   <div className="flex justify-between items-start">
                     <div>
                       {(() => {
@@ -6894,21 +7065,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             })()}
           </section>
 
-          {/* Ask Torqued AI — customer diagnostic assistant */}
-          <section className="space-y-4">
-            <Card className="p-6 bg-gradient-to-br from-torqued-red/10 to-card border-torqued-red/20 flex items-center gap-4 cursor-pointer hover:border-torqued-red/40 transition-all"
-              onClick={() => setChatOpen(true)}>
-              <div className="w-12 h-12 rounded-2xl bg-torqued-red/15 flex items-center justify-center shrink-0">
-                <Sparkles size={22} className="text-torqued-red" />
-              </div>
-              <div className="flex-1 min-w-0">
-                <h4 className="text-lg font-bold">Ask Torqued AI</h4>
-                <p className="text-sm text-muted">Not sure what's wrong? Describe it and get tailored help, then book.</p>
-              </div>
-              <ChevronRight size={20} className="text-muted shrink-0" />
-            </Card>
-          </section>
-
           {/* Pre-Purchase Inspection — routes into the standard quote flow */}
           {ppiWorkshops.length > 0 && (
             <section className="space-y-4">
@@ -7080,7 +7236,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   return (
     <div className={cn(
-      "min-h-screen transition-colors duration-300 flex flex-col",
+      "cust-ui font-raleway min-h-screen transition-colors duration-300 flex flex-col",
       "bg-background text-foreground"
     )}>
       <nav className="px-6 md:px-12 flex justify-between items-center h-20 sticky top-0 z-50 bg-background/80 backdrop-blur-xl border-b border-border relative group transition-all">
@@ -7550,7 +7706,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       if (customerOwnerId) {
                         await loadVehicleByRego(rego.toUpperCase().trim());
                       } else {
-                        setShowNewCustomerForm(true);
+                        openNewCustomerForm();
                       }
                     } catch {
                       setManualVehicleError('Could not connect. Please try again.');
@@ -7939,6 +8095,28 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           </div>
         )}
 
+        {offerPasskey && (
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm" onClick={() => offerPasskey !== 'adding' && setOfferPasskey(null)}>
+            <div role="dialog" aria-modal="true" aria-label="Add a passkey" onClick={e => e.stopPropagation()}
+              className="font-raleway w-full max-w-sm bg-card border border-border rounded-3xl p-6 space-y-4 shadow-2xl text-center">
+              <div className="w-14 h-14 rounded-2xl bg-torqued-red/10 text-torqued-red flex items-center justify-center mx-auto"><KeyRound size={28} /></div>
+              {offerPasskey === 'done' ? (<>
+                <p className="text-lg font-bold text-foreground">You're set</p>
+                <p className="text-sm text-muted">{offerPasskeyMsg} Next time, tap “Sign in with a passkey”.</p>
+                <Button fullWidth className="bg-torqued-red text-white normal-case tracking-normal" onClick={() => setOfferPasskey(null)}>Done</Button>
+              </>) : (<>
+                <p className="text-lg font-bold text-foreground">Skip the code next time?</p>
+                <p className="text-sm text-muted">Add a passkey and sign in with Face ID, Touch ID or your phone's screen lock. It syncs to your other devices, and works on a computer by scanning a QR code with your phone.</p>
+                {offerPasskey === 'error' && offerPasskeyMsg && <p className="text-xs font-semibold text-torqued-red" role="alert">{offerPasskeyMsg}</p>}
+                <div className="grid grid-cols-2 gap-2">
+                  <Button variant="outline" className="border-border text-foreground normal-case tracking-normal" disabled={offerPasskey === 'adding'} onClick={() => setOfferPasskey(null)}>Not now</Button>
+                  <Button className="bg-torqued-red text-white normal-case tracking-normal" disabled={offerPasskey === 'adding'} onClick={addCustomerPasskey}>{offerPasskey === 'adding' ? 'Adding…' : 'Add passkey'}</Button>
+                </div>
+              </>)}
+            </div>
+          </div>
+        )}
+
         {showOTPModal && (
           <div className="fixed inset-0 z-[110] flex items-center justify-center p-4">
             <motion.div
@@ -7962,6 +8140,25 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <h3 className="text-2xl font-black tracking-tighter leading-tight text-foreground">
                   {returningCustomerName ? `Welcome back, ${returningCustomerName} 👋` : 'Check Your Email 🔐'}
                 </h3>
+              </div>
+
+              {passkeysSupported() && (
+                <div className="space-y-2 font-raleway">
+                  <button
+                    type="button"
+                    disabled={magicVerifying}
+                    onClick={() => verifyWithPasskey(rego.toUpperCase().trim())}
+                    className="w-full h-12 rounded-xl bg-foreground text-background font-semibold text-sm inline-flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-50 transition-opacity"
+                  >
+                    <KeyRound size={18} aria-hidden /> {magicVerifying ? 'Waiting for your passkey…' : 'Sign in with a passkey'}
+                  </button>
+                  <p className="text-xs text-muted">Face ID, Touch ID, Windows Hello — or scan a QR code with your phone.</p>
+                  {passkeyError && <p className="text-xs font-semibold text-torqued-red" role="alert">{passkeyError}</p>}
+                  <div className="flex items-center gap-3 pt-2 text-[11px] text-muted"><span className="h-px flex-1 bg-border" />or use the emailed code<span className="h-px flex-1 bg-border" /></div>
+                </div>
+              )}
+
+              <div className="space-y-2">
                 <p className="text-xs text-muted leading-relaxed">
                   We sent a 6-digit verification code to
                 </p>
