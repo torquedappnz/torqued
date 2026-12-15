@@ -13,6 +13,8 @@ import { useTheme } from '../context/ThemeContext';
 
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../lib/supabase';
+import { ConcernAdvisor, concernForWorkshop, parseFaultCodes } from '../components/ConcernAdvisor';
+import { cityFromCoords, cityFromText } from '../lib/nzCities';
 import { authPasskey, registerPasskey, passkeysSupported, hasPasskey, listPasskeys, deletePasskey, describePasskey } from '../lib/passkey';
 
 const BRAND_LOGOS: Record<string, string> = {
@@ -981,6 +983,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [showBatchReview, setShowBatchReview] = useState(false);
   const [isDiagnosticMode, setIsDiagnosticMode] = useState(false);
   const [diagnosticComment, setDiagnosticComment] = useState('');
+  const [diagLights, setDiagLights] = useState<string[]>([]);
+  const [diagCodes, setDiagCodes] = useState('');
   const [evQuoteConcern, setEvQuoteConcern] = useState('');
   const [brakeRotorCheckMode, setBrakeRotorCheckMode] = useState(false);
   const [isDiagnosticSimulatedComplete, setIsDiagnosticSimulatedComplete] = useState(false);
@@ -1161,11 +1165,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [quoteFallbackCategoryId, setQuoteFallbackCategoryId] = useState<number | null>(null);
 
   const [mechanicsLoading, setMechanicsLoading] = useState(true);
+  const [approxCoords, setApproxCoords] = useState<{ lat: number; lng: number } | null>(null);
   useEffect(() => {
     fetch('/api/mechanics')
       .then(r => r.json())
       .then(d => {
         setRealMechanics((d.mechanics || []).map(mapMechanicRecord));
+        setApproxCoords(d.approx || null);
         setMechanicsLoading(false);
       })
       .catch(() => { setMechanicsLoading(false); });
@@ -1241,34 +1247,57 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       .sort((a, b) => (Number(!!b.isFeatured) - Number(!!a.isFeatured)) || (a.distance - b.distance));
   }, [realMechanics, customerCoords]);
 
-  // Per-mechanic estimated price for the mechanic-list step. Each workshop has its
-  // own labour_rate/shop_fee, so the headline "Est. Quote" must be re-priced per
-  // mechanic via the same endpoint (passing ?mechanic=<id>) rather than reusing one
-  // generic total for every card.
-  const [mechanicPrices, setMechanicPrices] = useState<Record<string, number>>({});
-  // Confirmed variant changed (picker OR auto-detect) → every cached card quote
-  // was priced against the wrong vehicle. Drop the cache so cards reprice.
-  useEffect(() => { setMechanicPrices({}); }, [vehicleModelSpec?.id]);
+  // Every workshop has its own labour rate and shop fee, so each one's full price list for this
+  // car is fetched once and totals are worked out from it — they always match what's ticked.
+  // Arrived on one workshop's own booking link → only that workshop's prices apply.
+  const [directBookProfile, setDirectBookProfile] = useState<Mechanic | null>(null);
+  const priceKey = vehicle?.rego ? `${vehicle.rego}|${vehicleModelSpec?.id || ''}` : '';
+  const [shopPrices, setShopPrices] = useState<{ key: string; byShop: Record<string, Record<string, number>> }>({ key: '', byShop: {} });
+  const shopPriceAsked = useRef<Set<string>>(new Set());
+  // The customer's city: shared location, then their saved home, then a guess from the connection.
+  const customerCity = (customerCoords && cityFromCoords(customerCoords.lat, customerCoords.lng)) || cityFromText(location) || (approxCoords && cityFromCoords(approxCoords.lat, approxCoords.lng)) || null;
+  const cityShops = useMemo(() => {
+    if (directBookProfile) return { city: null, shops: [directBookProfile] };
+    const inCity = customerCity ? mechanicsByDistance.filter(m => (cityFromCoords(m.latitude, m.longitude) || cityFromText(m.address)) === customerCity) : [];
+    return { city: inCity.length ? customerCity : null, shops: (inCity.length ? inCity : mechanicsByDistance).slice(0, 12) };
+  }, [mechanicsByDistance, customerCity, directBookProfile]);
   useEffect(() => {
-    if (!rego || mechanicsByDistance.length === 0 || selectedServices.length === 0) return;
-    let cancelled = false;
-    mechanicsByDistance.forEach(async (m) => {
-      if (!m.id || mechanicPrices[m.id] !== undefined) return;
+    if (!priceKey || step < 2) return;
+    // Step 2 needs the customer's city; the workshop list needs everyone on it.
+    (step >= 4 ? mechanicsByDistance : cityShops.shops).forEach(async (m) => {
+      const ask = `${priceKey}|${m.id}`;
+      if (!m.id || shopPriceAsked.current.has(ask)) return;
+      shopPriceAsked.current.add(ask);
       try {
-        const r = await fetch(`/api/fleet-prices?rego=${encodeURIComponent(rego)}&mechanic=${encodeURIComponent(m.id)}${vehicleModelSpec?.id ? `&vehicleModelId=${encodeURIComponent(vehicleModelSpec.id)}` : ''}`);
+        const r = await fetch(`/api/fleet-prices?rego=${encodeURIComponent(vehicle!.rego)}&mechanic=${encodeURIComponent(m.id)}${vehicleModelSpec?.id ? `&vehicleModelId=${encodeURIComponent(vehicleModelSpec.id)}` : ''}`);
+        if (!r.ok) throw new Error(String(r.status));
         const fp = await r.json();
-        if (cancelled) return;
-        // Each service's own .high already includes the workshop's shop fee where
-        // applicable (server-side) — do not add fp.shopFee again here.
-        let t = selectedServices.reduce((sum, id) => sum + (Number(fp?.prices?.[id]?.high) || 0), 0);
-        if (addWaterPump && waterPump && (selectedServices.includes('timing') || selectedServices.includes('timing_chain_full'))) {
-          t += Number(fp?.prices?.['thermostat_housing']?.high) || waterPump.high;
-        }
-        if (t > 0) setMechanicPrices(prev => ({ ...prev, [m.id]: t }));
-      } catch { /* keep the generic totalPrice fallback for this card */ }
+        // Each service's .high already includes the workshop's shop fee where it applies.
+        const list: Record<string, number> = {};
+        for (const [id, p] of Object.entries(fp?.prices ?? {}) as [string, any][]) if (Number(p?.high) > 0) list[id] = Number(p.high);
+        setShopPrices(prev => ({ key: priceKey, byShop: { ...(prev.key === priceKey ? prev.byShop : {}), [m.id]: list } }));
+      } catch { shopPriceAsked.current.delete(ask); /* that card keeps the general estimate */ }
     });
-    return () => { cancelled = true; };
-  }, [rego, mechanicsByDistance, selectedServices, addWaterPump, waterPump, vehicleModelSpec?.id, mechanicPrices]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [priceKey, step >= 2, step >= 4, mechanicsByDistance, cityShops]);
+  const shopPriceLists = shopPrices.key === priceKey ? shopPrices.byShop : {};
+  const shopDoes = (m: Mechanic, id: string) => !(id === 'wof' && (m as any).wofDisabled) && !(id === 'ppi' && (m as any).offersPpi === false);
+  // Cheapest price for one service at a workshop in the customer's city.
+  const fromPrice = (id: string): number | null => {
+    const prices = cityShops.shops.filter(m => shopDoes(m, id)).map(m => shopPriceLists[m.id]?.[id]).filter((n): n is number => n > 0);
+    return prices.length ? Math.min(...prices) : null;
+  };
+  const shopTotal = (m: Mechanic): number => {
+    const list = shopPriceLists[m.id];
+    if (!list) return 0;
+    let t = selectedServices.reduce((sum, id) => sum + (list[id] || 0), 0);
+    if (addWaterPump && waterPump && (selectedServices.includes('timing') || selectedServices.includes('timing_chain_full'))) t += list['thermostat_housing'] || waterPump.high;
+    return t;
+  };
+  const mechanicPrices: Record<string, number> = {};
+  for (const m of [...mechanicsByDistance, ...cityShops.shops]) { const t = shopTotal(m); if (t > 0) mechanicPrices[m.id] = t; }
+  // The cheapest single workshop for everything ticked — a total someone can actually book.
+  const cheapestShop = cityShops.shops.filter(m => mechanicPrices[m.id] && selectedServices.every(id => shopDoes(m, id))).sort((x, y) => mechanicPrices[x.id] - mechanicPrices[y.id])[0] || null;
 
   // "Learn more" expansion on a mechanic-list card — lazy-loads bio/phone (public
   // profile endpoint) and operating hours (availability endpoint) only once per
@@ -1334,7 +1363,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       const raw = localStorage.getItem(SESSION_KEY);
       if (!raw) return;
       const s = JSON.parse(raw);
-      if (s.verifiedAt && (Date.now() - s.verifiedAt) < SESSION_TTL) {
+      // A session with no account and no cars is a leftover from a bad sign-in: start clean.
+      const blank = !s.ownerId && !(Array.isArray(s.vehicles) && s.vehicles.length);
+      if (!blank && s.verifiedAt && (Date.now() - s.verifiedAt) < SESSION_TTL) {
         setCustomerVerifiedAt(s.verifiedAt);
         if (s.ownerId) setCustomerOwnerId(s.ownerId);
         if (s.email) setCustomerEmail(s.email);
@@ -1509,7 +1540,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   // customer goes through the normal flow but the mechanic-choice step is
   // skipped entirely and every price/booking is locked to this one mechanic.
   const [directBookMechanicIdParam] = useState(() => new URLSearchParams(window.location.search).get('book'));
-  const [directBookProfile, setDirectBookProfile] = useState<Mechanic | null>(null);
   const [directBookConfirmed, setDirectBookConfirmed] = useState(false);
   const [directBookError, setDirectBookError] = useState(false);
   useEffect(() => {
@@ -2388,6 +2418,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     return lines;
   };
 
+  // A diagnostic booking needs something to go on: words, a warning light or a fault code.
+  const diagHasConcern = !!diagnosticComment.trim() || diagLights.length > 0 || parseFaultCodes(diagCodes).length > 0;
   // Have the real per-vehicle prices arrived from /api/fleet-prices yet?
   const fleetPricesLoaded = Object.keys(fleetPricesRaw).length > 0;
   // A service that is offered but has no real instant price. We never invent a
@@ -3224,6 +3256,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     }
   };
 
+  // Sign-up, with anything we already know filled in.
+  const openNewCustomerForm = () => {
+    setNewCustomerName(prev => prev || userName || '');
+    setNewCustomerEmail(prev => prev || customerEmail || '');
+    setShowNewCustomerForm(true);
+  };
   const handleRegoLookup = async () => {
     if (!rego) return;
     const formattedRego = rego.toUpperCase().trim();
@@ -3233,6 +3271,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setReturningCustomerName(null);
 
     try {
+      // Signed in and it's one of their cars: go straight to it, no new code needed.
+      if (garageUnlocked && customerOwnerId && garageVehicles.some(v => v.rego === formattedRego)) {
+        await loadVehicleByRego(formattedRego);
+        return;
+      }
       const res = await fetch('/api/customer/check-plate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3274,7 +3317,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
           // If this customer is already verified, register the Carjam vehicle and load it
           if (customerOwnerId) {
-            const addRes = await fetch('/api/customer/manual-vehicle', {
+            const saved = await fetch('/api/customer/manual-vehicle', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -3286,10 +3329,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 ownerId: customerOwnerId,
               }),
             });
-            if (addRes.ok) {
-              await loadVehicleByRego(formattedRego);
-              return;
-            }
+            // Signed in: never ask them to create another account.
+            if (!saved.ok) { setPlateMatchError("We couldn't add this car just now. Please try again."); return; }
+            await loadVehicleByRego(formattedRego);
+            return;
           }
           // New customer — create vehicle record first (so register endpoint just sets owner_id)
           await fetch('/api/customer/manual-vehicle', {
@@ -3304,7 +3347,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               vehicleModelId: !Array.isArray(data.vehicleModelMatch) && data.vehicleModelMatch?.id ? data.vehicleModelMatch.id : null,
             }),
           });
-          setShowNewCustomerForm(true);
+          openNewCustomerForm();
           return;
         }
 
@@ -3315,12 +3358,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ownerId: customerOwnerId, rego: formattedRego }),
           });
-          if (addRes.ok) {
-            await loadVehicleByRego(formattedRego);
-            return;
-          }
+          if (!addRes.ok) { setPlateMatchError("We couldn't add this car just now. Please try again."); return; }
+          await loadVehicleByRego(formattedRego);
+          return;
         }
-        setShowNewCustomerForm(true);
+        openNewCustomerForm();
       } else {
         // Returning customer — 6-digit code emailed
         setReturningCustomerName(data.customerName);
@@ -3695,7 +3737,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       date: bookingDateTime || undefined,
       totalPrice: finalCalculatedPrice,
       depositPaid: undefined,
-      description: diagnosticComment?.trim() || faultCode || undefined,
+      description: (selectedServices.includes('diag_inspection') ? concernForWorkshop(diagnosticComment, diagLights, diagCodes) : diagnosticComment?.trim()) || faultCode || undefined,
     };
 
     if (isImmediatePayment) {
@@ -3914,7 +3956,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                               key={i}
                               onClick={() => {
                                 setVehicleModelSpec(opt);
-                                setMechanicPrices({}); // reprice per-mechanic quotes with the confirmed variant
                                 setShowSubmodelPicker(false);
                                 // Re-fetch fleet prices using the confirmed vehicle_models row
                                 if (opt.id) {
@@ -4246,7 +4287,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     return (
                       <button key={i} onClick={() => {
                         setVehicleModelSpec(opt);
-                                setMechanicPrices({}); // reprice per-mechanic quotes with the confirmed variant
                         const regoParam = vehicle?.rego || rego;
                         if (opt.id) {
                           fetch(`/api/fleet-prices?rego=${encodeURIComponent(regoParam)}&vehicleModelId=${encodeURIComponent(opt.id)}`)
@@ -4297,6 +4337,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
             {quotePath === 'service' ? (
               <div className="space-y-6">
+                {cityShops.shops.length > 0 && (
+                  <p className="text-sm text-muted">
+                    {directBookProfile ? <>Prices at <span className="font-semibold text-foreground">{directBookProfile.name}</span>.</>
+                      : cityShops.city ? <>Prices from the lowest-priced Torqued workshop in <span className="font-semibold text-foreground">{cityShops.city}</span>.</>
+                      : customerCity ? <>No Torqued workshop in {customerCity} yet. Prices are the lowest across our workshops.</> : <>Prices are the lowest across Torqued workshops.</>}
+                    {!directBookProfile && !customerCoords && !locationAsked && <> <button type="button" onClick={requestLocation} className="font-semibold text-foreground underline underline-offset-2">{customerCity ? `Not in ${customerCity}?` : 'Use my location'}</button></>}
+                  </p>
+                )}
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
                   {SERVICES.filter(service => {
                     if (service.id === 'thermostat_housing') return false;
@@ -4331,7 +4379,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           <span className="text-2xl">{service.icon}</span>
                           <span className="text-xs font-bold uppercase tracking-tight leading-tight">{serviceDisplayName(service.id, service.name)}</span>
                           {fp
-                            ? <span className="text-[10px] text-muted">${fp.high}</span>
+                            ? <span className="text-xs text-muted tabular-nums">{directBookProfile ? '' : 'From '}${(fromPrice(service.id) ?? fp.high).toLocaleString()}</span>
                             : fleetPricesLoaded
                               ? <span className="text-[10px] text-amber-500 font-semibold">Quote · ~1 hr</span>
                               : null}
@@ -4378,7 +4426,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       {[
                         { heading: 'Structural / Body', items: ['Panel alignment & gaps', 'Paint overspray / filler (signs of prior repair)', 'Underbody rust (critical in NZ)', 'Chassis rail inspection', 'Boot / firewall / engine bay (accident repair signs)'] },
                         { heading: 'Drivetrain & Engine', items: ['Engine oil condition & level', 'Coolant condition & level', 'Brake fluid condition & level', 'Transmission fluid', 'Belts & hoses condition', 'Leaks (oil / coolant / power steering)', 'Cold start behaviour & idle quality', 'Transmission shift quality (auto / manual)', 'AWD / 4WD engagement (if applicable)'] },
-                        { heading: 'Brakes & Suspension', items: ['Brake pad thickness', 'Brake rotor thickness', 'Brake fluid moisture content', 'Shock absorber condition', 'Bushes, ball joints, wheel bearings, CV joints', 'Steering rack play & boots'] },
+                        { heading: 'Brakes & Suspension', items: ['Brake pad thickness', 'Brake rotor thickness', 'Shock absorber condition', 'Bushes, ball joints, wheel bearings, CV joints', 'Steering rack play & boots'] },
                         { heading: 'Tyres', items: ['Tread depth (front, rear & spare)', 'Tyre age (DOT code)', 'Uneven wear patterns (alignment / suspension)'] },
                         { heading: 'Electrical & Safety', items: ['All exterior & interior lights', '12V battery health (load test — excludes HV battery)', 'OBD-II live fault code scan', 'A/C & heating function', 'Windscreen wipers & washers'] },
                       ].map(section => (
@@ -4593,14 +4641,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         const fp = fleetPricesRaw[id];
                         const svc = SERVICES.find(s => s.id === id);
                         if (!svc) return null;
-                        const combinedPrice = (id === 'water_pump' && hasTH && fp)
-                          ? fp.high + (fleetPricesRaw['thermostat_housing']?.high ?? 0)
-                          : fp?.high;
+                        const best = cheapestShop ? shopPriceLists[cheapestShop.id] : null;
+                        const priceOf = (sid: string) => best?.[sid] ?? fleetPricesRaw[sid]?.high ?? 0;
+                        const combinedPrice = !fp ? undefined : id === 'water_pump' && hasTH ? priceOf('water_pump') + priceOf('thermostat_housing') : priceOf(id);
                         return (
                           <div key={id} className="flex justify-between text-xs text-muted">
                             <span>{id === 'water_pump' && hasTH ? 'Water Pump & Thermostat Housing' : serviceDisplayName(id, svc.name)}</span>
                             {combinedPrice
-                              ? <span>${combinedPrice}</span>
+                              ? <span className="tabular-nums">${combinedPrice.toLocaleString()}</span>
                               : <span className="text-amber-500">Precise quote · ~1 business hr</span>}
                           </div>
                         );
@@ -4609,7 +4657,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     {addWaterPump && waterPump && selectedServices.includes('timing') && (
                       <div className="flex justify-between text-xs text-orange-500">
                         <span>Water Pump &amp; Thermostat Housing</span>
-                        <span>${waterPump.high}</span>
+                        <span>${(cheapestShop && shopPriceLists[cheapestShop.id]?.['thermostat_housing']) || waterPump.high}</span>
                       </div>
                     )}
                     {evQuoteConcern.trim() && !showUnlistedQuote && (
@@ -4620,9 +4668,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     )}
                     <div className="flex justify-between items-center pt-2 border-t border-border">
                       <span className="text-xs font-bold uppercase text-muted">
-                        {selectedQuoteJobs.length > 0 && totalPrice > 0 ? 'Estimated Total (priced jobs)' : 'Estimated Total'}
+                        {selectedQuoteJobs.length > 0 && totalPrice > 0 ? 'Estimated total (priced jobs)' : 'Estimated total'}
                       </span>
-                      <span className="text-xl font-bold text-torqued-red">${totalPrice}</span>
+                      <span className="text-xl font-bold text-torqued-red tabular-nums">{cheapestShop && !directBookProfile && <span className="text-sm font-semibold text-muted">From </span>}${(cheapestShop ? mechanicPrices[cheapestShop.id] : totalPrice).toLocaleString()}</span>
                     </div>
                     {selectedQuoteJobs.length > 0 && (
                       <div className="flex items-start gap-2 pt-2 mt-1 border-t border-border/60">
@@ -4768,16 +4816,22 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       onChange={e => setDiagnosticComment(e.target.value)}
                       className={cn(
                         "w-full bg-background border rounded-xl px-4 py-3 outline-none focus:bg-card transition-all min-h-[100px] text-foreground",
-                        selectedServices.includes('diag_inspection') && !diagnosticComment.trim()
+                        selectedServices.includes('diag_inspection') && !diagHasConcern
                           ? "border-torqued-red/60 focus:border-torqued-red"
                           : "border-border focus:border-torqued-red/30"
                       )}
                       placeholder={selectedServices.includes('diag_inspection')
-                        ? `Describe your concern about your ${[vehicle?.make, vehicle?.model].filter(Boolean).join(' ') || 'vehicle'} here`
+                        ? `What is your ${[vehicle?.make, vehicle?.model].filter(Boolean).join(' ') || 'vehicle'} doing? When does it happen — cold starts, braking, at speed? Any noises, smells or leaks?`
                         : 'Anything else we should know?'}
                     />
-                    {selectedServices.includes('diag_inspection') && !diagnosticComment.trim() && (
-                      <p className="text-[10px] text-torqued-red">Required for diagnostic bookings — your mechanic reviews this before the inspection.</p>
+                    {selectedServices.includes('diag_inspection') && !diagHasConcern && (
+                      <p className="text-xs text-torqued-red">Tell us what's wrong, pick a warning light or add a fault code. Your mechanic reads this before the inspection.</p>
+                    )}
+                    {selectedServices.includes('diag_inspection') && (
+                      <div className="pt-2">
+                        <ConcernAdvisor concern={diagnosticComment} lights={diagLights} setLights={setDiagLights} codes={diagCodes} setCodes={setDiagCodes}
+                          vehicle={vehicle ? { make: vehicle.make, model: vehicle.model, year: vehicle.year, variant: vehicle.variant } : null} mileage={mileage} ownerId={customerOwnerId} />
+                      </div>
                     )}
                   </div>
                 )}
@@ -4785,7 +4839,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   <div className="flex gap-4">
                     <Button variant="outline" onClick={() => setStep(1)}>Back</Button>
                     <Button className="flex-1 bg-torqued-red" onClick={() => { lookupFleetQuote(); setStep(3); }}
-                      disabled={selectedServices.length === 0 || (selectedServices.includes('diag_inspection') && !diagnosticComment.trim())}>
+                      disabled={selectedServices.length === 0 || (selectedServices.includes('diag_inspection') && !diagHasConcern)}>
                       Continue →
                     </Button>
                   </div>
@@ -7626,7 +7680,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       if (customerOwnerId) {
                         await loadVehicleByRego(rego.toUpperCase().trim());
                       } else {
-                        setShowNewCustomerForm(true);
+                        openNewCustomerForm();
                       }
                     } catch {
                       setManualVehicleError('Could not connect. Please try again.');
