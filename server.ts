@@ -7,6 +7,7 @@ import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
+import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { serviceInsight, serviceDateMs, type ServiceInsight } from './src/lib/serviceStatus.js';
 
 dotenv.config();
@@ -721,7 +722,8 @@ app.get('/api/cron/abandoned-bookings', async (req, res) => {
     const secret = process.env.CRON_SECRET;
     if (secret && req.headers.authorization !== `Bearer ${secret}`)
       return res.status(401).json({ error: 'Unauthorized' });
-    res.json(await sweepAbandonedDrafts());
+    const swept = await sweepAbandonedDrafts();
+    res.json({ ...swept, payoutReport: await emailWeeklyPayoutReport() });
   } catch (err) {
     console.error('[cron/abandoned-bookings]', err);
     res.status(500).json({ error: 'Cron failed' });
@@ -4267,7 +4269,7 @@ function adminOk(req: express.Request): boolean {
   const key = (req.query.key as string) || req.body?.key;
   if (!key) return false;
   // Accept the master env password OR a valid signed admin session token
-  return key === (process.env.ADMIN_PASSWORD || 'torqued-admin-2026') || !!readAdminSession(key);
+  return (!!process.env.ADMIN_PASSWORD && key === process.env.ADMIN_PASSWORD) || !!readAdminSession(key);
 }
 
 // ── Admin auth helpers (pbkdf2 hashing + signed session/setup tokens) ──
@@ -4434,7 +4436,8 @@ app.post('/api/admin/send-login', async (req, res) => {
     const transporter = getMailTransporter();
     if (!transporter) return res.status(503).json({ error: 'Email not configured' });
 
-    const tempPass = process.env.ADMIN_PASSWORD || 'torqued-admin-2026';
+    const tempPass = process.env.ADMIN_PASSWORD;
+    if (!tempPass) return res.status(503).json({ error: 'ADMIN_PASSWORD is not set. Use the "set your password" email instead.' });
     const html = emailWrap(`<tr><td style="padding:36px 32px;">
 ${emailTitle('Admin Portal Access')}
 ${emailPara("You've been granted admin access to the Torqued back-office.")}
@@ -4752,44 +4755,15 @@ app.post('/api/auth/set-password', async (req, res) => {
   }
 });
 
-// GET /api/admin/weekly-report — prior Mon–Sun job revenue per mechanic (paid out in full, no commission)
-app.get('/api/admin/weekly-report', async (req, res) => {
-  if (!adminOk(req)) return res.status(401).json({ error: 'Unauthorized' });
-  try {
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.json({ rows: [] });
-    const now = new Date();
-    const dow = (now.getDay() + 6) % 7;
-    const thisMon = new Date(now); thisMon.setHours(0, 0, 0, 0); thisMon.setDate(now.getDate() - dow);
-    const start = new Date(thisMon); start.setDate(thisMon.getDate() - 7);
-    const end = new Date(thisMon); end.setMilliseconds(-1);
-
-    const { data: bookings } = await supabase.from('bookings')
-      .select('mechanic_id, total_price, payment_status, created_at, completed_at')
-      .eq('payment_status', 'confirmed')
-      .gte('created_at', start.toISOString());
-    const inRange = (bookings ?? []).filter((b: any) => {
-      const t = new Date(b.completed_at || b.created_at).getTime();
-      return t >= start.getTime() && t <= end.getTime();
-    });
-    const { data: mechs } = await supabase.from('profiles').select('id, name').eq('role', 'mechanic');
-    const nameOf = (id: string) => (mechs ?? []).find((m: any) => m.id === id)?.name || id;
-
-    const byMech: Record<string, { gross: number; jobs: number }> = {};
-    inRange.forEach((b: any) => {
-      const k = b.mechanic_id || 'unassigned';
-      byMech[k] = byMech[k] || { gross: 0, jobs: 0 };
-      byMech[k].gross += parseFloat(b.total_price) || 0; byMech[k].jobs += 1;
-    });
-    const rows = Object.entries(byMech).map(([id, v]) => ({
-      mechanicId: id, name: nameOf(id), jobs: v.jobs,
-      gross: Math.round(v.gross * 100) / 100, payout: Math.round(v.gross * 100) / 100,
-    }));
-    res.json({ periodStart: start.toISOString(), periodEnd: end.toISOString(), rows });
-  } catch (err) {
-    console.error('[admin/weekly-report]', err);
-    res.status(500).json({ error: 'Could not build report' });
-  }
+// Workshop bank details, the weekly payout report and the bank file
+const emailWeeklyPayoutReport = payoutRoutes(app, {
+  getSupabaseAdmin, getStripe, readAdminSession,
+  sendEmail: async (to, subject, title, paragraphs) => {
+    const transporter = getMailTransporter();
+    if (!transporter) throw new Error('Email not configured');
+    const html = emailWrap(`<tr><td style="padding:36px 32px;">${emailTitle(title)}${paragraphs.map(p => p.startsWith('<table') ? p.replace('<table', '<table style="margin:0 0 16px;font-size:12px;"') : emailPara(p)).join('')}</td></tr>`);
+    await transporter.sendMail({ from: MAIL_FROM(), to, subject, html });
+  },
 });
 
 // POST /api/admin/set-subscription — suspend/reactivate a mechanic
@@ -5222,7 +5196,7 @@ app.post('/api/mechanic/save-onboarding', async (req, res) => {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
-    const allowed = ['name','legal_name','nzbn','address','phone','owner_name','owner_phone','years_in_trade','bio','profile_photo_url','bank_account_name','bank_account_number','labour_rate','shop_fee','technicians','parts_lead_days','service_areas','diagnostic_tools','certifications','banner_image','cancellation_notice_hours','cancellation_partial_refund_pct','billing_start_date','agreement_signed_at','agreement_signed_by','offers_ppi','wants_wof','subscription_tier'];
+    const allowed = ['name','legal_name','nzbn','address','phone','owner_name','owner_phone','years_in_trade','bio','profile_photo_url','labour_rate','shop_fee','technicians','parts_lead_days','service_areas','diagnostic_tools','certifications','banner_image','cancellation_notice_hours','cancellation_partial_refund_pct','billing_start_date','agreement_signed_at','agreement_signed_by','offers_ppi','wants_wof','subscription_tier'];
     const update: Record<string, any> = {};
     // An empty string on a numeric/date column (e.g. years_in_trade left blank by an
     // admin-onboarded account that skips straight to the contract step) fails the

@@ -187,16 +187,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Hard safety net: never let the loading screen hang past 5s.
     const failsafe = setTimeout(() => { if (mounted) setIsAuthReady(true); }, 5000);
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    // Supabase runs this callback while it holds its session lock, and every other
+    // supabase call waits for that lock. Awaiting one in here deadlocks the client:
+    // getSession() (so mechanicFetch) then hangs until the page is reloaded. So do
+    // the profile load after the callback has returned.
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       const supabaseUser = session?.user ?? null;
       setUser(supabaseUser);
-      if (supabaseUser) {
-        try { await loadProfile(supabaseUser); } catch (e) { console.error('loadProfile failed:', e); }
-      } else {
+      if (!supabaseUser) {
         setUserProfile(null);
         setUserRole(null);
+        if (mounted) setIsAuthReady(true);
+        return;
       }
-      if (mounted) setIsAuthReady(true);
+      setTimeout(async () => {
+        if (!mounted) return;
+        try { await loadProfile(supabaseUser); } catch (e) { console.error('loadProfile failed:', e); }
+        if (mounted) setIsAuthReady(true);
+      }, 0);
     });
 
     return () => { mounted = false; clearTimeout(failsafe); subscription.unsubscribe(); };

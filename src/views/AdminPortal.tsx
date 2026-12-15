@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Logo } from '../components/Logo';
 import { Button } from '../components/Button';
+import { PayoutsAdmin } from '../components/PayoutsAdmin';
 import { authPasskey, registerPasskey, passkeysSupported, hasPasskey } from '../lib/passkey';
-import { LayoutDashboard, Search, Wrench, BookOpen, Shield, Rocket, ChevronRight, Download } from 'lucide-react';
+import { LayoutDashboard, Search, Wrench, BookOpen, Landmark, Shield, Rocket, ChevronRight, Download } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { PLANS, planById } from '../plans';
 
@@ -18,7 +19,7 @@ export const AdminPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const [setupDone, setSetupDone] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<'overview' | 'search' | 'mechanics' | 'bookings' | 'compliance' | 'postmvp'>('overview');
+  const [tab, setTab] = useState<'overview' | 'search' | 'mechanics' | 'bookings' | 'payouts' | 'compliance' | 'postmvp'>('overview');
   const [overview, setOverview] = useState<any>(null);
   const [mechanics, setMechanics] = useState<any[]>([]);
   const [mechFilter, setMechFilter] = useState<'all' | 'live' | 'onboarding'>('all');
@@ -526,6 +527,7 @@ export const AdminPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     { id: 'search', label: 'Search', icon: Search },
     { id: 'mechanics', label: 'Mechanics', icon: Wrench },
     { id: 'bookings', label: 'Bookings', icon: BookOpen },
+    { id: 'payouts', label: 'Payouts', icon: Landmark },
     { id: 'compliance', label: 'Compliance', icon: Shield },
     { id: 'postmvp', label: 'Post-MVP', icon: Rocket },
   ] as const;
@@ -821,21 +823,7 @@ export const AdminPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <h2 className="text-2xl font-black uppercase tracking-tight text-foreground">Recent Bookings</h2>
-              <Button size="sm" className="bg-torqued-red text-white" onClick={async () => {
-                const r = await fetch(`/api/admin/weekly-report?key=${encodeURIComponent(key)}`);
-                const d = await r.json();
-                const rows = d.rows || [];
-                // No commission: payout = gross (subscription-only model)
-                const header = 'Mechanic,Jobs,Gross,Payout\n';
-                const body = rows.map((x: any) => `"${(x.name || '').replace(/"/g, '""')}",${x.jobs},${x.gross},${x.payout}`).join('\n');
-                const totals = rows.reduce((a: any, x: any) => ({ jobs: a.jobs + x.jobs, gross: a.gross + x.gross, payout: a.payout + x.payout }), { jobs: 0, gross: 0, payout: 0 });
-                const csv = header + body + `\n"TOTAL",${totals.jobs},${totals.gross.toFixed(2)},${totals.payout.toFixed(2)}`;
-                const blob = new Blob([csv], { type: 'text/csv' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a'); a.href = url;
-                a.download = `Torqued-Weekly-Report-${(d.periodStart || '').slice(0, 10)}.csv`; a.click();
-                URL.revokeObjectURL(url);
-              }}>Download weekly report (CSV)</Button>
+              <Button size="sm" variant="outline" onClick={() => setTab('payouts')}>Weekly payouts</Button>
             </div>
             {bookings.map(b => (
               <div key={b.id} className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between gap-4 text-sm">
@@ -852,6 +840,8 @@ export const AdminPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
             ))}
           </div>
         )}
+
+        {tab === 'payouts' && <PayoutsAdmin session={key} />}
 
         {tab === 'compliance' && (
           <div className="space-y-6">

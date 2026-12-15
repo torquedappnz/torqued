@@ -47,6 +47,7 @@ import { Button } from '../components/Button';
 import { Card } from '../components/Card';
 import { Input } from '../components/Input';
 import { VehicleTimelineAnalysis } from '../components/VehicleTimelineAnalysis';
+import { PayoutAccount, savePayoutAccount } from '../components/PayoutAccount';
 import { PrePurchaseInspection } from '../components/PrePurchaseInspection';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, LineChart, Line } from 'recharts';
 import { formatCurrency, calculateGST, cn } from '../utils';
@@ -250,16 +251,17 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [obStep, setObStep] = useState(0);
   const [obSaving, setObSaving] = useState(false);
   const [obError, setObError] = useState('');
+  const [obBank, setObBank] = useState({ name: '', number: '' });   // saved on its own, never with the profile
   const [ob, setOb] = useState<{
     name: string; legal_name: string; nzbn: string; address: string; phone: string;
     owner_name: string; owner_phone: string; years_in_trade: string; bio: string;
-    bank_account_name: string; bank_account_number: string; labour_rate: number;
+    labour_rate: number;
     technicians: number; parts_lead_days: number; billing_start_date: string;
     signer_title: string; gst_number: string; wants_wof: boolean; subscription_tier: PlanTier;
   }>({
     name: '', legal_name: '', nzbn: '', address: '', phone: '', owner_name: '', owner_phone: '',
     years_in_trade: '', bio: '',
-    bank_account_name: '', bank_account_number: '', labour_rate: 145, technicians: 1, parts_lead_days: 1,
+    labour_rate: 145, technicians: 1, parts_lead_days: 1,
     billing_start_date: (() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toISOString().slice(0, 10); })(),
     signer_title: '', gst_number: '', wants_wof: false, subscription_tier: 'pro',
   });
@@ -599,8 +601,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     y += 4; doc.line(15, y, 195, y); y += 8; doc.setFontSize(10);
     row('', '', 'Gross (jobs)', `$${gross.toFixed(2)}`);
     row('', '', 'Torqued commission', '$0.00');
-    doc.setTextColor(255, 24, 0); row('', '', 'YOUR PAYOUT', `$${payout.toFixed(2)}`, true);
-    doc.setTextColor(120, 120, 120); doc.setFontSize(8); doc.text('Torqued charges no commission. Your monthly plan is billed separately to your card and is not deducted here.', 15, y + 4);
+    doc.setTextColor(255, 24, 0); row('', '', 'PAID JOBS', `$${payout.toFixed(2)}`, true);
+    doc.setTextColor(120, 120, 120); doc.setFontSize(8); doc.text('Includes payments you took yourself. Your Torqued payouts, less card processing fees, are under Payments in your portal.', 15, y + 4);
     doc.save(`Torqued-Weekly-Report-${start.toISOString().slice(0, 10)}.pdf`);
   };
 
@@ -4409,7 +4411,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         <div>
           <p className="text-sm text-muted">
             {currentPlan ? <>You're on <span className="font-bold text-foreground">Torqued {currentPlan.name}</span> (${currentPlan.exGst}/month + GST), billed to your card. </> : 'Your monthly plan is billed to your card. '}
-            Torqued takes no commission — job payments are paid out to you in full.
+            Torqued takes no commission: online job payments are paid out to you weekly, less card processing fees.
           </p>
         </div>
 
@@ -4429,6 +4431,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <p className="text-lg font-black mt-1 text-foreground">{formatCurrency(weekRevenue)}</p>
           </Card>
         </div>
+
+        <PayoutAccount />
 
         {!sub.active && (
           <Card className="p-5 bg-torqued-red/5 border-torqued-red/20 space-y-4">
@@ -4453,7 +4457,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         <Card className="p-4 bg-card border-border flex items-center justify-between gap-4">
           <div>
             <p className="text-sm font-bold text-foreground">Weekly revenue report</p>
-            <p className="text-xs text-muted">Last completed week (Mon–Sun): your paid jobs, paid out in full.</p>
+            <p className="text-xs text-muted">Last completed week (Mon–Sun): every paid job, including payments you took yourself.</p>
           </div>
           <Button size="sm" className="bg-torqued-red text-white shrink-0" onClick={downloadWeeklyReport}>Download PDF</Button>
         </Card>
@@ -5044,9 +5048,17 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           {obStep === 2 && (
             <div className="space-y-4">
               <div><h2 className="text-2xl font-black tracking-tight">Payout Details</h2><p className="text-sm text-muted">Where we send your earnings.</p></div>
-              <div><label className={obLabel}>Name on account</label><input className={obInput} value={ob.bank_account_name} onChange={e=>setOb({...ob,bank_account_name:e.target.value})} /></div>
-              <div><label className={obLabel}>Bank account number</label><input className={obInput} placeholder="00-0000-0000000-00" value={ob.bank_account_number} onChange={e=>setOb({...ob,bank_account_number:e.target.value})} /></div>
-              <div className="flex gap-3"><Button variant="outline" className="border-border text-white" onClick={()=>setObStep(1)}>Back</Button><Button fullWidth className="bg-torqued-red text-white" onClick={()=>setObStep(3)}>Continue</Button></div>
+              <div><label className={obLabel}>Legal account name</label><input className={obInput} autoComplete="off" placeholder="As shown on your bank statement" value={obBank.name} onChange={e=>setObBank({...obBank,name:e.target.value})} /></div>
+              <div><label className={obLabel}>NZ bank account number</label><input className={obInput} inputMode="numeric" autoComplete="off" placeholder="00-0000-0000000-00" value={obBank.number} onChange={e=>setObBank({...obBank,number:e.target.value})} /></div>
+              {obError && <p role="alert" className="text-xs text-torqued-red font-semibold">{obError}</p>}
+              <div className="flex gap-3"><Button variant="outline" className="border-border text-white" onClick={()=>{setObError('');setObStep(1);}}>Back</Button><Button fullWidth className="bg-torqued-red text-white" disabled={obSaving} onClick={async()=>{
+                setObError('');
+                if (obBank.name.trim() || obBank.number.trim()) {
+                  setObSaving(true);
+                  try { await savePayoutAccount(obBank.name, obBank.number); } catch (e: any) { setObError(e?.message || 'Could not save your bank account.'); return; } finally { setObSaving(false); }
+                }
+                setObStep(3);
+              }}>{obBank.name.trim() || obBank.number.trim() ? 'Continue' : 'Skip for now'}</Button></div>
             </div>
           )}
 
