@@ -7324,7 +7324,7 @@ ${concern.replace(/<\/?customer_description>/gi, '') || '(none)'}
 
 // POST /api/ai/ppi-comments — draft the inspector's comments for a pre-purchase
 // inspection from the results ticked on the checklist (status + notes per item).
-app.post('/api/ai/ppi-comments', async (req, res) => {
+app.post('/api/ai/ppi-comments', requireMechanic(), async (req, res) => {
   try {
     const { mechanicId, vehicle, mileage, items } = req.body || {};
     if (!mechanicId) return res.status(400).json({ error: 'mechanicId required' });

@@ -1550,7 +1550,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!user?.id || !coldForm.rego || histOtpInput.replace(/\D/g, '').length !== 6) return;
     setHistAccessState('verifying'); setHistAccessMsg(null);
     try {
-      const r = await fetch('/api/mechanic/verify-history-code', {
+      const r = await mechanicFetch('/api/mechanic/verify-history-code', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mechanicId: user.id, rego: coldForm.rego, code: histOtpInput }),
       });
@@ -1567,7 +1567,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const resendHistoryRequest = async () => {
     if (!user?.id || !coldForm.rego) return;
     try {
-      const r = await fetch('/api/mechanic/request-history-link', {
+      const r = await mechanicFetch('/api/mechanic/request-history-link', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mechanicId: user.id, rego: coldForm.rego, customerEmail: coldForm.email || undefined, resend: true }),
       });

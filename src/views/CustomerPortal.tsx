@@ -666,7 +666,7 @@ function mapMechanicRecord(m: any): Mechanic {
 
 export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const { theme, setTheme } = useTheme();
-  const { user, userProfile, logout, checkPlateExists, registerVehicle, updateProfile } = useAuth();
+  const { user, userProfile, logout, registerVehicle, updateProfile } = useAuth();
 
   const loadImageDataUrl = (src: string): Promise<string | null> =>
     new Promise((resolve) => {

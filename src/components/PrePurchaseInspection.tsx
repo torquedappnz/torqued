@@ -138,7 +138,7 @@ export const PrePurchaseInspection: React.FC<{
     if (comments.trim() && !window.confirm('Replace your current comments with an AI draft?')) return;
     setDrafting(true); setDraftErr(null);
     try {
-      const r = await fetch('/api/ai/ppi-comments', {
+      const r = await mechanicFetch('/api/ai/ppi-comments', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mechanicId, vehicle, mileage, items: buildChecklist() }),
       });
