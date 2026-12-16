@@ -30,7 +30,6 @@ interface AuthContextType {
   logout: () => Promise<void>;
   registerVehicle: (vehicle: Vehicle) => Promise<void>;
   updateProfile: (updates: Partial<UserProfile>) => Promise<void>;
-  checkPlateExists: (rego: string) => Promise<{ exists: boolean; ownerEmail: string | null; vehicle?: any }>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -187,16 +186,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Hard safety net: never let the loading screen hang past 5s.
     const failsafe = setTimeout(() => { if (mounted) setIsAuthReady(true); }, 5000);
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
+    // Supabase runs this callback while it holds its session lock, and every other
+    // supabase call waits for that lock. Awaiting one in here deadlocks the client:
+    // getSession() (so mechanicFetch) then hangs until the page is reloaded. So do
+    // the profile load after the callback has returned.
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       const supabaseUser = session?.user ?? null;
       setUser(supabaseUser);
-      if (supabaseUser) {
-        try { await loadProfile(supabaseUser); } catch (e) { console.error('loadProfile failed:', e); }
-      } else {
+      if (!supabaseUser) {
         setUserProfile(null);
         setUserRole(null);
+        if (mounted) setIsAuthReady(true);
+        return;
       }
-      if (mounted) setIsAuthReady(true);
+      setTimeout(async () => {
+        if (!mounted) return;
+        try { await loadProfile(supabaseUser); } catch (e) { console.error('loadProfile failed:', e); }
+        if (mounted) setIsAuthReady(true);
+      }, 0);
     });
 
     return () => { mounted = false; clearTimeout(failsafe); subscription.unsubscribe(); };
@@ -293,21 +300,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUserProfile(prev => prev ? { ...prev, ...updates } : null);
   };
 
-  const checkPlateExists = async (rego: string) => {
-    const formattedRego = rego.toUpperCase().trim();
-    const { data } = await supabase
-      .from('vehicles')
-      .select('rego, make, model, year, owner_id')
-      .eq('rego', formattedRego)
-      .single();
-
-    return {
-      exists: !!data,
-      ownerEmail: null,
-      vehicle: data ?? undefined,
-    };
-  };
-
   return (
     <AuthContext.Provider value={{
       user,
@@ -321,7 +313,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       logout,
       registerVehicle,
       updateProfile,
-      checkPlateExists,
     }}>
       {children}
     </AuthContext.Provider>
