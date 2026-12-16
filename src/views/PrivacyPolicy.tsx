@@ -89,7 +89,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({ onBack }) => {
           <LI><span className="text-foreground font-semibold">Business information:</span> Business or trading name, New Zealand Business Number (NZBN), and business contact details.</LI>
           <LI><span className="text-foreground font-semibold">Owner verification:</span> Owner name, identity verification details, and supporting documentation submitted during onboarding.</LI>
           <LI><span className="text-foreground font-semibold">Trade credentials:</span> Relevant trade certificates and qualifications submitted for mechanic verification.</LI>
-          <LI><span className="text-foreground font-semibold">Payment information:</span> Bank account details for payout purposes, processed securely through Stripe Connect. We do not store raw bank account numbers independently of Stripe's secure vault.</LI>
+          <LI><span className="text-foreground font-semibold">Payment information:</span> The legal name and number of your bank account, used only to pay you. We store these in a restricted part of our database, separate from your profile, and only authorised Torqued staff who make payouts can see them in full.</LI>
           <LI><span className="text-foreground font-semibold">Operational data:</span> Quotes generated, parts data, customer service records, and booking history associated with your mechanic portal.</LI>
           <LI><span className="text-foreground font-semibold">AI interaction data:</span> Mechanic portal data including parts data, customer service records, and quotes that may be processed by our AI features. See section 8.</LI>
           <LI><span className="text-foreground font-semibold">Usage data:</span> Platform activity and analytics data. See section 9.</LI>
@@ -175,9 +175,8 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({ onBack }) => {
         </P>
         <H3>Stripe, Inc. (United States)</H3>
         <P>
-          Stripe processes payment transactions and mechanic payouts. Customer payment card data and mechanic bank
-          account details are stored within Stripe's secure infrastructure. Torqued does not hold raw payment or
-          banking details independently of Stripe. Stripe maintains its own privacy policy and is certified under
+          Stripe processes payment transactions. Customer payment card data is stored within Stripe's secure
+          infrastructure, and Torqued does not hold it. Mechanic payouts are made by bank transfer. Stripe maintains its own privacy policy and is certified under
           internationally recognised data security standards.
         </P>
         <H3>Supabase, Inc. (Database hosted in Tokyo, Japan)</H3>
