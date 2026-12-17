@@ -1164,14 +1164,14 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
     (async () => {
       try {
-        // A session_id is only present on a successful checkout return (cancel goes
-        // to ?canceled=true). The mechanic is logged in, so activate them directly —
-        // this also handles $0 promo subscriptions where payment_status != 'paid'.
-        await mechanicFetch('/api/mechanic/activate', {
+        // A session_id is present on a checkout return (cancel goes to ?canceled=true).
+        // The server reads that checkout back from Stripe before unlocking anything.
+        const res = await mechanicFetch('/api/mechanic/activate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mechanicId: user.id }),
+          body: JSON.stringify({ mechanicId: user.id, sessionId }),
         });
+        if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || 'Activation failed');
         await mechanicFetch('/api/mechanic/save-onboarding', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ mechanicId: user.id, fields: {}, complete: true }),

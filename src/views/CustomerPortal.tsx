@@ -2285,7 +2285,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             // Update profiling with collected details
             if (updateProfile) {
               updateProfile({ 
-                email: customerEmailStr || undefined,
                 name: customerNameStr || undefined,
                 phone: customerPhoneStr || undefined
               });

@@ -48,7 +48,6 @@ const PUBLIC_MECHANIC_ROUTES: Array<[string, RegExp]> = [
   ['POST', /^\/ensure-confirmed$/],            // login auto-heal (no session yet)
   ['POST', /^\/forgot-password$/],             // password reset (no session yet)
   ['POST', /^\/resend$/],                      // resend sign-in link (no session yet)
-  ['POST', /^\/email-trial$/],                 // trial-code email, not workshop-scoped
   ['POST', /^\/accept-reschedule$/],           // the CUSTOMER accepts (web + iOS)
 ];
 // Routes the admin back-office may call for any workshop with its admin key.
@@ -2762,69 +2761,6 @@ app.post('/api/mechanic/ensure-confirmed', async (req, res) => {
   }
 });
 
-// Mechanic subscription promo codes (no card required). Extend this map as needed.
-const MECHANIC_PROMOS: Record<string, { trialDays: number; label: string }> = {
-  SRITORQUED: { trialDays: 30, label: '30-day free trial' },
-};
-
-// POST /api/mechanic/redeem-promo — activate via a promo code, no payment
-app.post('/api/mechanic/redeem-promo', async (req, res) => {
-  try {
-    const { mechanicId, code } = req.body;
-    if (!mechanicId || !code) return res.status(400).json({ error: 'mechanicId and code are required' });
-
-    const promo = MECHANIC_PROMOS[String(code).toUpperCase().trim()];
-    if (!promo) return res.status(404).json({ error: 'Invalid promo code.' });
-
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-
-    const { error } = await supabase.from('profiles')
-      .update({ subscription_active: true })
-      .eq('id', mechanicId);
-    if (error) return res.status(500).json({ error: error.message });
-
-    res.json({ activated: true, trialDays: promo.trialDays, label: promo.label });
-  } catch (err) {
-    console.error('[mechanic/redeem-promo]', err);
-    res.status(500).json({ error: 'Could not redeem code' });
-  }
-});
-
-// POST /api/mechanic/email-trial — emails the trial code to a mechanic (sent from prod SMTP)
-app.post('/api/mechanic/email-trial', async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'email required' });
-    const transporter = getMailTransporter();
-    if (!transporter) return res.status(503).json({ error: 'Email not configured' });
-
-    const html = `<div style="font-family:-apple-system,Arial,sans-serif;max-width:480px;margin:auto;background:#150402;border-radius:16px;overflow:hidden;border:1px solid rgba(255,24,0,.2)">
-<div style="background:#050100;padding:24px;text-align:center;border-bottom:3px solid #FF1800"><img src="${LOGO_URL}" width="180" style="height:auto"/></div>
-<div style="padding:32px;color:#fff">
-<h2 style="margin:0 0 4px;text-transform:uppercase">Your 30-Day Free Trial</h2>
-<p style="color:rgba(255,255,255,.6);font-size:14px">Skip the monthly plan fee — no credit card required. Torqued never charges commission.</p>
-<div style="background:rgba(255,24,0,.08);border:1px solid rgba(255,24,0,.3);border-radius:12px;padding:18px;margin:20px 0;text-align:center">
-<p style="margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:2px;color:rgba(255,255,255,.5)">Trial Code</p>
-<p style="margin:0;font-family:monospace;font-size:28px;font-weight:900;letter-spacing:4px;color:#FF1800">sritorqued</p>
-</div>
-<p style="font-size:13px;color:rgba(255,255,255,.7)">Log in at <a href="https://torqued.site/mechanic" style="color:#FF1800">torqued.site/mechanic</a>, enter <strong>sritorqued</strong> in the promo field on the activation screen, and click Apply — your Garage Hub unlocks instantly.</p>
-<a href="https://torqued.site/mechanic" style="display:inline-block;background:#FF1800;color:#fff;font-weight:900;text-transform:uppercase;font-size:13px;letter-spacing:1px;text-decoration:none;padding:14px 32px;border-radius:10px;margin-top:8px">Open Mechanic Portal</a>
-</div></div>`;
-
-    await transporter.sendMail({
-      from: MAIL_FROM(),
-      to: email,
-      subject: 'Your Torqued 30-day trial code: sritorqued',
-      html,
-    });
-    res.json({ sent: true });
-  } catch (err) {
-    console.error('[mechanic/email-trial]', err);
-    res.status(500).json({ error: 'Failed to send' });
-  }
-});
-
 // Resolve customer name, car label ("VW Golf GTE (RAH190)") and mechanic name for a booking
 async function getBookingContext(bookingId: string) {
   const ctx = { custName: '', email: '', custPhone: '', rego: '', vehicleLabel: '', mileage: null as number | null, mechanicName: '', mechanicEmail: '' };
@@ -5322,6 +5258,12 @@ app.post('/api/mechanic/save-onboarding', async (req, res) => {
       const { data: existing } = await supabase.from('profiles').select('review_status').eq('id', mechanicId).maybeSingle();
       if (existing?.review_status !== 'approved') update.review_status = 'pending';
     }
+    // The plan is chosen before paying. Once subscribed it follows what Stripe bills.
+    if (update.subscription_tier !== undefined) {
+      const { data: sub, error: subErr } = await supabase.from('profiles').select('subscription_active').eq('id', mechanicId).maybeSingle();
+      if (subErr) return res.status(500).json({ error: subErr.message });
+      if (sub?.subscription_active) delete update.subscription_tier;
+    }
 
     let { error } = await supabase.from('profiles').update(update).eq('id', mechanicId);
     // If migration 012 hasn't been run yet, the cancellation columns won't exist — retry without them
@@ -5564,19 +5506,45 @@ app.post('/api/mechanic/update-address', async (req, res) => {
   }
 });
 
-// POST /api/mechanic/activate — force-activate a mechanic's subscription (service role,
-// bypasses RLS so it always persists). Used by the activation/return flows.
+// POST /api/mechanic/activate — switches the subscription on when a workshop returns
+// from Stripe checkout. The checkout is read back from Stripe: it must be a finished
+// subscription checkout for this workshop, and that subscription must still be live.
 app.post('/api/mechanic/activate', async (req, res) => {
   try {
     const id = authedMechanicId(req);
+    const sessionId = String(req.body?.sessionId || '');
+    if (!sessionId) return res.status(400).json({ error: 'sessionId is required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
-    const { error } = await supabase.from('profiles')
-      .update({ subscription_active: true })
-      .eq('id', id);
+    const stripe = getStripe();
+    if (!stripe) {
+      // Local development without Stripe keys only (see makeSubscriptionCheckout).
+      if (process.env.NODE_ENV === 'production' || sessionId !== 'mock_sub_session_id') {
+        return res.status(500).json({ error: 'Stripe not configured' });
+      }
+      const { error } = await supabase.from('profiles').update({ subscription_active: true }).eq('id', id);
+      if (error) return res.status(500).json({ error: error.message });
+      return res.json({ activated: true });
+    }
+
+    const session: any = await stripe.checkout.sessions.retrieve(sessionId, { expand: ['subscription'] }).catch(() => null);
+    const sub = session?.subscription;
+    const verified = session?.mode === 'subscription' && session.status === 'complete'
+      && session.metadata?.mechanicId === id && ['active', 'trialing'].includes(sub?.status);
+    if (!verified) return res.status(402).json({ error: 'No paid subscription checkout found for this workshop.' });
+
+    const { error } = await saveMechanicTier(supabase, id, {
+      subscription_active: true,
+      stripe_subscription_id: sub.id,
+      subscription_tier: normaliseTier(session.metadata?.tier),
+    });
     if (error) return res.status(500).json({ error: error.message });
-    res.json({ activated: true });
+    if (session.metadata?.launchOffer) {
+      try { await applyLaunchOfferSchedule(stripe, sub.id); }
+      catch (e) { console.error('[mechanic/activate] launch schedule failed:', (e as Error).message); }
+    }
+    res.json({ activated: true, tier: normaliseTier(session.metadata?.tier) });
   } catch (err) {
     console.error('[mechanic/activate]', err);
     res.status(500).json({ error: 'Activation failed' });
@@ -9280,44 +9248,6 @@ app.post('/api/stripe/create-subscription', requireMechanic(), async (req, res) 
   } catch (err) {
     console.error('Error creating Stripe subscription session:', err);
     res.status(500).json({ error: err instanceof Error ? err.message : 'Internal Server Error' });
-  }
-});
-
-// POST /api/stripe/activate-subscription — verifies a paid checkout session and
-// activates the mechanic's subscription server-side (service role, no RLS race).
-app.post('/api/stripe/activate-subscription', async (req, res) => {
-  try {
-    const { sessionId } = req.body;
-    if (!sessionId) return res.status(400).json({ error: 'sessionId is required' });
-
-    const stripe = getStripe();
-    if (!stripe) return res.status(500).json({ error: 'Stripe not configured' });
-
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
-    const paid = session.payment_status === 'paid' || session.status === 'complete';
-    const mechanicId = session.metadata?.mechanicId;
-
-    if (!paid) return res.json({ activated: false, reason: 'not_paid' });
-    if (!mechanicId) return res.json({ activated: false, reason: 'no_mechanic' });
-
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-
-    const { error } = await saveMechanicTier(supabase, mechanicId, {
-      subscription_active: true,
-      stripe_subscription_id: (session.subscription as string) || null,
-      subscription_tier: normaliseTier(session.metadata?.tier),
-    });
-
-    if (error) return res.status(500).json({ error: error.message });
-    if (session.metadata?.launchOffer && session.subscription) {
-      try { await applyLaunchOfferSchedule(stripe, session.subscription as string); }
-      catch (e) { console.error('[activate-subscription] launch schedule failed:', (e as Error).message); }
-    }
-    res.json({ activated: true, tier: normaliseTier(session.metadata?.tier) });
-  } catch (err) {
-    console.error('[activate-subscription]', err);
-    res.status(500).json({ error: 'Activation failed' });
   }
 });
 
