@@ -317,20 +317,13 @@ async function workshopMaySeeHistory(supabase: any, mechanicId: string, rego: st
   if (link.data?.length) return true;
 
   const [jobs, vehicle] = await Promise.all([
-    supabase.from('bookings').select('status, customer_id, email, is_cold_quote, created_at').eq('mechanic_id', mechanicId).eq('vehicle_rego', rego),
+    supabase.from('bookings').select('status, customer_id, is_cold_quote, created_at').eq('mechanic_id', mechanicId).eq('vehicle_rego', rego),
     supabase.from('vehicles').select('owner_id').eq('rego', rego).maybeSingle(),
   ]);
   if (jobs.error || vehicle.error) throw new Error((jobs.error || vehicle.error).message);
   const ownerId = vehicle.data?.owner_id ? String(vehicle.data.owner_id) : null;
-  let ownerEmail: string | null = null;
-  if (ownerId) {
-    const { data, error } = await supabase.from('profiles').select('email').eq('id', ownerId).maybeSingle();
-    if (error) throw new Error(error.message);
-    ownerEmail = data?.email ?? null;
-  }
   const consented = (jobs.data ?? []).filter((b: any) => ['in_progress', 'completed'].includes(b.status)
-    || (!b.is_cold_quote && !['cancelled', 'declined'].includes(b.status)
-      && !!ownerId && (String(b.customer_id) === ownerId || sameEmail(b.email, ownerEmail))));
+    || (!b.is_cold_quote && !['cancelled', 'declined'].includes(b.status) && !!ownerId && String(b.customer_id) === ownerId));
   if (!consented.length) return false;
 
   const refs = [`rego:${rego}`, ...(ownerId ? [ownerId] : [])];
@@ -825,50 +818,79 @@ app.post('/api/mechanic/update-job-status', async (req, res) => {
   }
 });
 
-// POST /api/bookings/persist — service-role booking upsert (used by $0/promo bookings that skip Stripe)
+// ── Saving bookings for the website and apps ──
+// A caller may create a booking, never change one: the id has to be new. The account comes
+// from the customer's session, and nothing sent can record money as received.
+function newBookingRows(data: any, id: string, set: { customer_id: string | null; status: string; payment_status: string; email: string | null }) {
+  const serviceIds: string[] = Array.isArray(data.serviceIds) ? data.serviceIds : [];
+  const total = Math.max(0, Number(data.totalPrice) || 0);
+  // `meta` holds the payment ledger and billing terms, which only the server writes.
+  const { meta: _meta, ...quoteItems } = data.quoteItems && typeof data.quoteItems === 'object' ? data.quoteItems : ({} as any);
+  const base = {
+    ...set,
+    mechanic_id: data.mechanicId,
+    vehicle_rego: data.vehicleId || null,
+    payment_method: data.paymentMethod || null,
+    date: data.date || null,
+    total_price: total,
+    deposit_paid: null,
+    customer_name: data.customerName || null,
+    customer_phone: data.customerPhone || null,
+    description: data.description || null,
+    quote_items: data.quoteItems ? quoteItems : null,
+  };
+  // A diagnostic booked with other work is two jobs: the $99 inspection and the rest.
+  if (serviceIds.includes('diag_inspection') && serviceIds.some(x => x !== 'diag_inspection')) {
+    const diag = Math.min(99, total);
+    return [
+      { ...base, id, service_ids: ['diag_inspection'], total_price: diag, quote_items: null, transaction_id: id },
+      { ...base, id: crypto.randomUUID(), service_ids: serviceIds.filter(x => x !== 'diag_inspection'), total_price: total - diag, transaction_id: id },
+    ];
+  }
+  return [{ ...base, id, service_ids: serviceIds }];
+}
+
+// Record a completed checkout on its booking. Whoever pays, the details already on the
+// booking stay; the checkout only fills in blanks.
+async function markBookingPaid(supabase: any, bookingId: string, session: any): Promise<void> {
+  const { data: row, error: findErr } = await supabase.from('bookings').select('status, email, customer_name, customer_phone').eq('id', bookingId).maybeSingle();
+  if (findErr) throw new Error(findErr.message);
+  if (!row) return;
+  const update: Record<string, any> = { payment_status: 'confirmed', stripe_session_id: session.id };
+  if (!['in_progress', 'completed', 'cancelled'].includes(row.status)) update.status = 'booked';
+  const paidBy = session.customer_details || {};
+  if (paidBy.email && (!row.email || isPlaceholderEmail(row.email))) update.email = paidBy.email;
+  if (paidBy.name && !row.customer_name) update.customer_name = paidBy.name;
+  if (paidBy.phone && !row.customer_phone) update.customer_phone = paidBy.phone;
+  const { error } = await supabase.from('bookings').update(update).eq('id', bookingId);
+  if (error) throw new Error(error.message);
+  // Keep the phone on the account too, only for the customer who was signed in when paying.
+  const userId = session.metadata?.userId;
+  if (paidBy.phone && userId) await supabase.from('profiles').update({ phone: paidBy.phone }).eq('id', userId);
+}
+
+// POST /api/bookings/persist — save a new booking that doesn't go through Stripe
 app.post('/api/bookings/persist', async (req, res) => {
   try {
-    const { bookingData, userId } = req.body;
-    if (!bookingData?.id) return res.status(400).json({ error: 'bookingData.id required' });
+    const { bookingData } = req.body;
+    if (!bookingData?.id || !bookingData.mechanicId) return res.status(400).json({ error: 'bookingData.id and mechanicId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const customer = await readCustomerSession(req, res);
 
-    const serviceIds: string[] = bookingData.serviceIds || [];
-    const hasDiag = serviceIds.includes('diag_inspection');
-    const hasNonDiag = serviceIds.some((s: string) => s !== 'diag_inspection');
-
-    const baseFields = {
-      customer_id: userId || null,
-      mechanic_id: bookingData.mechanicId,
-      vehicle_rego: bookingData.vehicleId || null,
-      // Only the workshop marks a job under way or done (that also opens the car's history to it).
-      status: ['in_progress', 'completed'].includes(bookingData.status) ? 'booked' : bookingData.status || 'booked',
-      payment_status: bookingData.paymentStatus || 'pending_payment',
-      payment_method: bookingData.paymentMethod || null,
-      date: bookingData.date || null,
-      total_price: bookingData.totalPrice || 0,
-      deposit_paid: bookingData.depositPaid ?? null,
-      customer_name: bookingData.customerName || null,
-      customer_phone: bookingData.customerPhone || null,
+    const free = !(Number(bookingData.totalPrice) > 0);
+    const rows = newBookingRows(bookingData, String(bookingData.id), {
+      customer_id: customer?.ownerId ?? null,
+      // Only the workshop marks a job accepted, under way or done.
+      status: ['booked', 'pending', 'pending_payment'].includes(bookingData.status) ? bookingData.status : 'booked',
+      // "Paid" only when there is nothing to pay; otherwise Stripe or the workshop says so.
+      payment_status: ['pending', 'pending_payment', 'awaiting_approval'].includes(bookingData.paymentStatus)
+        || (free && bookingData.paymentStatus === 'confirmed') ? bookingData.paymentStatus : 'pending_payment',
       email: bookingData.email || null,
-      description: bookingData.description || null,
-      quote_items: bookingData.quoteItems ?? null,
-    };
-
-    if (hasDiag && hasNonDiag) {
-      const diagId = bookingData.id;
-      const repairId = crypto.randomUUID();
-      const diagPrice = 99;
-      const repairPrice = Math.max(0, (bookingData.totalPrice || 0) - diagPrice);
-      // The itemised quote_items breakdown belongs to the repair job, not the $99 diagnostic.
-      const { error: e1 } = await supabase.from('bookings').upsert({ ...baseFields, id: diagId, service_ids: ['diag_inspection'], total_price: diagPrice, quote_items: null, transaction_id: diagId }, { onConflict: 'id' });
-      if (e1) return res.status(500).json({ error: e1.message });
-      const { error: e2 } = await supabase.from('bookings').upsert({ ...baseFields, id: repairId, service_ids: serviceIds.filter((s: string) => s !== 'diag_inspection'), total_price: repairPrice, transaction_id: diagId }, { onConflict: 'id' });
-      if (e2) return res.status(500).json({ error: e2.message });
-    } else {
-      const { error } = await supabase.from('bookings').upsert({ ...baseFields, id: bookingData.id, service_ids: serviceIds }, { onConflict: 'id' });
-      if (error) return res.status(500).json({ error: error.message });
-    }
+    });
+    const { error } = await supabase.from('bookings').insert(rows);
+    if (error?.code === '23505') return res.status(409).json({ error: 'That booking already exists.' });
+    if (error) return res.status(500).json({ error: error.message });
 
     // A real booking exists now — retire any abandoned-booking draft for this
     // rego+email so the recovery email never goes out after conversion.
@@ -9352,35 +9374,14 @@ app.post('/api/stripe/webhook', async (req, res) => {
   switch (event.type) {
     case 'checkout.session.completed': {
       const session = event.data.object as Stripe.Checkout.Session;
-      const { type, bookingId, mechanicId, source, userId } = session.metadata ?? {};
+      const { type, bookingId, mechanicId, source } = session.metadata ?? {};
 
       if (type === 'repair_payment' && bookingId && (session.metadata as any)?.quotePayKind) {
         try { await applyQuoteCheckout(supabase, session); console.log(`[Webhook] Quote ${bookingId} payment recorded`); }
         catch (e) { console.error('[Webhook] quote checkout failed:', e); }
       } else if (type === 'repair_payment' && bookingId) {
-        // Don't overwrite an existing customer email with Stripe's if we already have one on the booking.
-        const update: Record<string, any> = {
-          payment_status: 'confirmed', status: 'booked', stripe_session_id: session.id,
-        };
-        const stripePhone = session.customer_details?.phone;
-        if (session.customer_details?.email) update.email = session.customer_details.email;
-        if (session.customer_details?.name) update.customer_name = session.customer_details.name;
-        if (stripePhone) update.customer_phone = stripePhone;
-        const { error } = await supabase.from('bookings').update(update).eq('id', bookingId);
-        if (error) console.error('[Webhook] Failed to update booking:', error.message);
-        else console.log(`[Webhook] Booking ${bookingId} confirmed via payment`);
-
-        // Sync the phone Stripe collected back to the customer's profile so it persists system-wide
-        // and can be shared with mechanics. Match by userId (if known) else by the Stripe email.
-        if (stripePhone) {
-          try {
-            if (userId) {
-              await supabase.from('profiles').update({ phone: stripePhone }).eq('id', userId);
-            } else if (session.customer_details?.email) {
-              await supabase.from('profiles').update({ phone: stripePhone }).ilike('email', session.customer_details.email);
-            }
-          } catch (e) { console.error('[Webhook] phone profile sync failed:', e); }
-        }
+        try { await markBookingPaid(supabase, bookingId, session); console.log(`[Webhook] Booking ${bookingId} confirmed via payment`); }
+        catch (e) { console.error('[Webhook] Failed to update booking:', (e as Error).message); }
 
         // In-app (iOS) bookings get NO web success page, so send the confirmation email here,
         // built from the actual booking row so it always matches what was booked.
@@ -9922,7 +9923,7 @@ const isPlaceholderEmail = (email: string) => {
 // Endpoint 2: Create Stripe Checkout Session for Consumer Repair Fee / Deposit
 app.post('/api/stripe/create-payment', async (req, res) => {
   try {
-    const { amount, bookingId, customerEmail, description, bookingData, userId, source } = req.body;
+    const { amount, bookingId, customerEmail, description, bookingData, source } = req.body;
     if (!amount || !bookingId) {
       return res.status(400).json({ error: 'Amount and bookingId are required' });
     }
@@ -9941,45 +9942,34 @@ app.post('/api/stripe/create-payment', async (req, res) => {
       });
     }
 
-    // Persist booking to Supabase before redirecting to Stripe (even for anonymous
-    // customers — keyed on mechanic so it shows in the mechanic/admin portals).
-    if (bookingData) {
-      const supabase = getSupabaseAdmin();
-      if (supabase) {
-        const serviceIds: string[] = bookingData.serviceIds || [];
-        const hasDiag = serviceIds.includes('diag_inspection');
-        const hasNonDiag = serviceIds.some((s: string) => s !== 'diag_inspection');
-        const baseFields = {
-          customer_id: userId || null,
-          mechanic_id: bookingData.mechanicId,
-          vehicle_rego: bookingData.vehicleId || null,
-          status: 'pending_payment',
-          payment_status: 'pending',
-          payment_method: bookingData.paymentMethod || null,
-          date: bookingData.date || null,
-          total_price: bookingData.totalPrice || 0,
-          deposit_paid: bookingData.depositPaid ?? null,
-          customer_name: bookingData.customerName || null,
-          customer_phone: bookingData.customerPhone || null,
-          email: bookingData.email || customerEmail || null,
-          description: bookingData.description || null,
-          quote_items: bookingData.quoteItems ?? null,
-        };
-        if (hasDiag && hasNonDiag) {
-          const repairId = crypto.randomUUID();
-          const diagPrice = 99;
-          const repairPrice = Math.max(0, (bookingData.totalPrice || 0) - diagPrice);
-          const { error: e1 } = await supabase.from('bookings').upsert({ ...baseFields, id: bookingId, service_ids: ['diag_inspection'], total_price: diagPrice, quote_items: null, transaction_id: bookingId }, { onConflict: 'id' });
-          if (e1) console.error('[create-payment] Failed to persist diag booking:', e1.message);
-          const { error: e2 } = await supabase.from('bookings').upsert({ ...baseFields, id: repairId, service_ids: serviceIds.filter((s: string) => s !== 'diag_inspection'), total_price: repairPrice, transaction_id: bookingId }, { onConflict: 'id' });
-          if (e2) console.error('[create-payment] Failed to persist repair booking:', e2.message);
-        } else {
-          const { error } = await supabase.from('bookings').upsert({ ...baseFields, id: bookingId, service_ids: serviceIds }, { onConflict: 'id' });
-          if (error) console.error('[create-payment] Failed to persist booking:', error.message);
-        }
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+    const customer = await readCustomerSession(req, res);
+    const pay = Number(amount);
+    const covers = (owed: number) => Number.isFinite(pay) && pay >= owed - 0.005;
+
+    // An existing booking is paid as it stands. A new one is saved before checkout.
+    const { data: existing, error: findErr } = await supabase.from('bookings').select('status, total_price, quoted_price').eq('id', bookingId).maybeSingle();
+    if (findErr) throw new Error(findErr.message);
+    if (existing) {
+      if (['cancelled', 'declined'].includes(existing.status)) return res.status(409).json({ error: 'This booking was cancelled.' });
+      const owed = Number(existing.quoted_price) > 0 ? Number(existing.quoted_price) : Number(existing.total_price) || 0;
+      if (!(owed > 0)) return res.status(409).json({ error: 'There is nothing to pay on this booking yet.' });
+      if (!covers(owed)) return res.status(409).json({ error: 'The price of this booking has changed. Refresh the page and try again.' });
+    } else {
+      if (!bookingData?.mechanicId) return res.status(404).json({ error: 'Booking not found' });
+      const total = Number(bookingData.totalPrice);
+      if (!(total > 0) || !covers(total)) return res.status(400).json({ error: 'The amount does not match the booking.' });
+      const rows = newBookingRows(bookingData, String(bookingId), {
+        customer_id: customer?.ownerId ?? null, status: 'pending_payment', payment_status: 'pending',
+        email: bookingData.email || customerEmail || null,
+      });
+      const { error } = await supabase.from('bookings').insert(rows);
+      if (error) {
+        console.error('[create-payment] Failed to save booking:', error.message);
+        return res.status(error.code === '23505' ? 409 : 500).json({ error: 'Could not save your booking. Please try again.' });
       }
     }
-
 
     const session = await stripe.checkout.sessions.create({
       payment_method_types: ['card', 'afterpay_clearpay', 'klarna'],
@@ -10006,20 +9996,18 @@ app.post('/api/stripe/create-payment', async (req, res) => {
         ? `${origin}/app-paid?booking=${bookingId}&session_id={CHECKOUT_SESSION_ID}`
         : `${origin}/customer?session_id={CHECKOUT_SESSION_ID}&booking_id=${bookingId}`,
       cancel_url: isIOS ? `${origin}/app-cancelled?booking=${bookingId}` : `${origin}/customer?canceled=true`,
-      customer_email: isPlaceholderEmail(customerEmail) ? undefined : customerEmail.trim(),
+      customer_email: isPlaceholderEmail(customerEmail) ? undefined : String(customerEmail).trim(),
       metadata: {
         bookingId,
         type: 'repair_payment',
         source: isIOS ? 'ios' : 'web',
-        userId: userId || ''
+        userId: customer?.ownerId || ''
       }
     } as any);
 
-    // Store the session id on the booking so refunds work even without webhooks
-    if (bookingData) {
-      const sb = getSupabaseAdmin();
-      if (sb) await sb.from('bookings').update({ stripe_session_id: session.id }).eq('id', bookingId);
-    }
+    // Store the session id on a new booking so refunds work even without webhooks. An existing
+    // booking gets it once the payment completes.
+    if (!existing) await supabase.from('bookings').update({ stripe_session_id: session.id }).eq('id', bookingId);
 
     res.json({ id: session.id, url: session.url });
   } catch (err) {
@@ -10057,22 +10045,7 @@ app.get('/api/stripe/verify-session', async (req, res) => {
       if (supabase) { try { await applyQuoteCheckout(supabase, session); } catch (e) { console.warn('[verify-session] quote checkout failed:', (e as Error).message); } }
     } else if (paid && bookingId) {
       const supabase = getSupabaseAdmin();
-      if (supabase) {
-        const update: Record<string, any> = { payment_status: 'confirmed', status: 'booked', stripe_session_id: session.id };
-        const stripePhone = session.customer_details?.phone;
-        if (session.customer_details?.email) update.email = session.customer_details.email;
-        if (session.customer_details?.name) update.customer_name = session.customer_details.name;
-        if (stripePhone) update.customer_phone = stripePhone;
-        try { await supabase.from('bookings').update(update).eq('id', bookingId); } catch (e) { console.warn('[verify-session] confirm failed:', (e as Error).message); }
-        // Persist the Stripe-collected phone to the customer profile (system-wide, shareable with mechanics)
-        if (stripePhone) {
-          const uid = (session.metadata as any)?.userId;
-          try {
-            if (uid) await supabase.from('profiles').update({ phone: stripePhone }).eq('id', uid);
-            else if (session.customer_details?.email) await supabase.from('profiles').update({ phone: stripePhone }).ilike('email', session.customer_details.email);
-          } catch (e) { console.warn('[verify-session] phone sync failed:', (e as Error).message); }
-        }
-      }
+      if (supabase) { try { await markBookingPaid(supabase, bookingId, session); } catch (e) { console.warn('[verify-session] confirm failed:', (e as Error).message); } }
     }
 
     res.json({

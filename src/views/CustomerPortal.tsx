@@ -199,7 +199,7 @@ const EVQuoteRequest: React.FC<{
       customerId: customerOwnerId || undefined,
     };
     try {
-      const r = await fetch('/api/bookings/persist', {
+      const r = await customerFetch('/api/bookings/persist', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bookingData: payload, userId: customerOwnerId }),
       });
@@ -1670,7 +1670,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ payKind: kind, date: quoteDate || undefined, customerEmail: customerEmail || undefined }),
           })
-        : await fetch('/api/stripe/create-payment', {
+        : await customerFetch('/api/stripe/create-payment', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ amount: quoteReview.total, bookingId: quoteReview.id, customerEmail: customerEmail || undefined, description: `Torqued quote ${quoteReview.id}` }),
           });
@@ -2928,13 +2928,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           body: JSON.stringify({ bookingId: job.id, date: `${repairSelectedDate}T${repairDropTime}` }),
         }).catch(() => {});
       }
-      const res = await fetch('/api/stripe/create-payment', {
+      const res = await customerFetch('/api/stripe/create-payment', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ amount, bookingId: job.id, customerEmail: customerEmail || user?.email, description: `Torqued repair quote ${job.id}` }),
       });
       const session = await res.json();
       if (session?.url) { window.location.href = session.url; return; }
-      alert('Could not open checkout. Please try again.');
+      alert(session?.error || 'Could not open checkout. Please try again.');
     } catch { alert('Could not open checkout.'); }
     finally { setRepairBusy(false); }
   };
@@ -2950,7 +2950,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setPpiBusy(true);
     try {
       const bookingId = (crypto as any).randomUUID ? crypto.randomUUID() : `ppi_${Date.now()}`;
-      const res = await fetch('/api/stripe/create-payment', {
+      const res = await customerFetch('/api/stripe/create-payment', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           amount: 199, bookingId, customerEmail: customerEmail || user?.email,
@@ -2965,7 +2965,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       });
       const session = await res.json();
       if (session?.url) { window.location.href = session.url; return; }
-      alert('Could not open checkout. Please try again.');
+      alert(session?.error || 'Could not open checkout. Please try again.');
     } catch { alert('Could not open checkout.'); }
     finally { setPpiBusy(false); }
   };
@@ -3680,7 +3680,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     // Auto-save separate quote request when mixed mode (pre-qualified + unlisted concern)
     if (evQuoteConcern.trim()) {
       const evQuoteId = (crypto as any).randomUUID ? crypto.randomUUID() : `ev_${Date.now()}`;
-      fetch('/api/bookings/persist', {
+      customerFetch('/api/bookings/persist', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           bookingData: {
@@ -3720,7 +3720,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         .map(id => serviceDisplayName(id, SERVICES.find(s => s.id === id)?.name || id))
         .join(', ');
       quoteRequestId = (crypto as any).randomUUID ? crypto.randomUUID() : `q_${Date.now()}`;
-      await fetch('/api/bookings/persist', {
+      await customerFetch('/api/bookings/persist', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           bookingData: {
@@ -3850,7 +3850,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         localStorage.setItem('pending_booking', JSON.stringify(newJob));
 
         // Persist via service role so it shows in mechanic/admin portals even for anonymous customers
-        fetch('/api/bookings/persist', {
+        customerFetch('/api/bookings/persist', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             bookingData: { ...newJob, email: customerEmail || userProfile?.email || user?.email || null, customerName: catalogCustomerName, customerPhone: catalogQuoteItems.customerPhone, quoteItems: catalogQuoteItems },
@@ -3870,7 +3870,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       localStorage.setItem('pending_booking', JSON.stringify(newJob));
 
       try {
-        const response = await fetch('/api/stripe/create-payment', {
+        const response = await customerFetch('/api/stripe/create-payment', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3918,24 +3918,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
     // Default local & auth fallback (Finance Now, pending approvals, etc.)
     if (user) {
-      supabase.from('bookings').upsert({
-        id: newJob.id,
-        customer_id: user.id,
-        mechanic_id: newJob.mechanicId,
-        vehicle_rego: newJob.vehicleId || null,
-        service_ids: newJob.serviceIds,
-        status: newJob.status,
-        payment_status: newJob.paymentStatus,
-        payment_method: newJob.paymentMethod,
-        date: newJob.date,
-        total_price: newJob.totalPrice,
-        deposit_paid: newJob.depositPaid ?? null,
-        customer_name: catalogCustomerName ?? null,
-        customer_phone: catalogQuoteItems.customerPhone ?? null,
-        quote_items: catalogQuoteItems,
-      }, { onConflict: 'id' }).then(({ error }) => {
-        if (error) console.error('Failed to persist booking:', error.message);
-      });
+      customerFetch('/api/bookings/persist', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bookingData: { ...newJob, email: customerEmail || userProfile?.email || user.email || null, customerName: catalogCustomerName, customerPhone: catalogQuoteItems.customerPhone, quoteItems: catalogQuoteItems },
+        }),
+      }).catch(e => console.error('Failed to persist booking:', e));
     }
     setActiveJobs(prev => [...prev, newJob]);
     setLatestBooking(newJob);
