@@ -702,6 +702,12 @@ function mapMechanicRecord(m: any): Mechanic {
   } as any;
 }
 
+// Timing prices depend on which engine was matched, so a new answer replaces them outright.
+const withoutTimingPrices = (prices: Record<string, number>) => {
+  const { timing: _timing, timing_chain_full: _chain, ...rest } = prices;
+  return rest;
+};
+
 export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const { theme, setTheme } = useTheme();
   const { user, userProfile, logout, registerVehicle, updateProfile } = useAuth();
@@ -2467,6 +2473,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     return fallback;
   };
 
+  // A full chain replacement can't stay selected for a car that isn't chain-driven.
+  useEffect(() => {
+    if (vehicleTimingDrive === 'belt') setSelectedServices(prev => prev.includes('timing_chain_full') ? prev.filter(x => x !== 'timing_chain_full') : prev);
+  }, [vehicleTimingDrive]);
+
   // Price for a service on the ACTIVE vehicle: use the vehicle's real DB pricing
   // (vehicle_specs.service_prices) when available, else fall back to the generic base.
   const priceFor = (id: string) => {
@@ -2632,6 +2643,15 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const load = ++carLoadRef.current;
     const current = () => carLoadRef.current === load;
     setManualHistory([]);
+    // Nothing about the last car's engine carries over to this one.
+    setFleetPricesRaw({});
+    setFleetVehicleId(null);
+    setVehicleTimingDrive(null);
+    setWaterPumpRecommended(false);
+    setWaterPump(null);
+    setWaterPumpInDB(false);
+    setTimingIntervalKm(null);
+    setAddWaterPump(false);
     try {
       const res = await customerFetch(`/api/vehicles/${rego}`);
       if (!res.ok) throw new Error('Vehicle not found');
@@ -2689,7 +2709,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         .then((fp: any) => {
           if (!current()) return;
           if (fp?.vehicleId) setFleetVehicleId(fp.vehicleId);
-          if (fp?.timingDrive) setVehicleTimingDrive(fp.timingDrive as 'belt' | 'chain' | 'na');
+          setVehicleTimingDrive((fp?.timingDrive ?? null) as 'belt' | 'chain' | 'na' | null);
           setWaterPumpRecommended(!!fp?.waterPumpRecommended);
           setWaterPump(fp?.waterPump ?? null);
           setTimingIntervalKm(fp?.timingIntervalKm ?? null);
@@ -2700,7 +2720,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             for (const [svcId, p] of Object.entries(fp.prices as Record<string, any>)) {
               fleetHighs[svcId] = p.high;
             }
-            setVehiclePrices({ ...legacyPrices, ...fleetHighs });
+            setVehiclePrices({ ...withoutTimingPrices(legacyPrices), ...fleetHighs });
             setFleetPricesRaw(fp.prices);
             if (fp?.waterPumpInDB !== undefined) setWaterPumpInDB(!!fp.waterPumpInDB);
             if (fp?.differentialInDB !== undefined) setDifferentialInDB(!!fp.differentialInDB);
@@ -3516,7 +3536,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             setVehiclePrices(prev => {
               const fleetHighs: Record<string, number> = {};
               for (const [svcId, p] of Object.entries(fp.prices as Record<string, any>)) fleetHighs[svcId] = p.high;
-              return { ...prev, ...fleetHighs };
+              return { ...withoutTimingPrices(prev), ...fleetHighs };
             });
             // Each service's own .high already includes the shop fee where applicable.
             let recomputed = selectedServices.reduce((sum, id) => sum + (Number(fp.prices?.[id]?.high) || 0), 0);
@@ -4051,7 +4071,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                     .then(r => r.json())
                                     .then((fp: any) => {
                                       if (fp?.vehicleId) setFleetVehicleId(fp.vehicleId);
-                                      if (fp?.timingDrive) setVehicleTimingDrive(fp.timingDrive as 'belt' | 'chain' | 'na');
+                                      setVehicleTimingDrive((fp?.timingDrive ?? null) as 'belt' | 'chain' | 'na' | null);
                                       setWaterPumpRecommended(!!fp?.waterPumpRecommended);
                                       setWaterPump(fp?.waterPump ?? null);
                                       setTimingIntervalKm(fp?.timingIntervalKm ?? null);
@@ -4059,7 +4079,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                       if (fp?.prices && Object.keys(fp.prices).length > 0) {
                                         const highs: Record<string, number> = {};
                                         for (const [svcId, p] of Object.entries(fp.prices as Record<string, any>)) highs[svcId] = (p as any).high;
-                                        setVehiclePrices(prev => ({ ...prev, ...highs }));
+                                        setVehiclePrices(prev => ({ ...withoutTimingPrices(prev), ...highs }));
                                         setFleetPricesRaw(fp.prices);
                                         if (fp?.waterPumpInDB !== undefined) setWaterPumpInDB(!!fp.waterPumpInDB);
             if (fp?.differentialInDB !== undefined) setDifferentialInDB(!!fp.differentialInDB);
@@ -4379,7 +4399,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                             .then(r => r.json())
                             .then((fp: any) => {
                               if (fp?.vehicleId) setFleetVehicleId(fp.vehicleId);
-                              if (fp?.timingDrive) setVehicleTimingDrive(fp.timingDrive as 'belt' | 'chain' | 'na');
+                              setVehicleTimingDrive((fp?.timingDrive ?? null) as 'belt' | 'chain' | 'na' | null);
                               setWaterPumpRecommended(!!fp?.waterPumpRecommended);
                               setWaterPump(fp?.waterPump ?? null);
                               setTimingIntervalKm(fp?.timingIntervalKm ?? null);
@@ -4387,7 +4407,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                               if (fp?.prices && Object.keys(fp.prices).length > 0) {
                                 const highs: Record<string, number> = {};
                                 for (const [svcId, p] of Object.entries(fp.prices as Record<string, any>)) highs[svcId] = (p as any).high;
-                                setVehiclePrices(prev => ({ ...prev, ...highs }));
+                                setVehiclePrices(prev => ({ ...withoutTimingPrices(prev), ...highs }));
                                 setFleetPricesRaw(fp.prices);
                                 if (fp?.waterPumpInDB !== undefined) setWaterPumpInDB(!!fp.waterPumpInDB);
             if (fp?.differentialInDB !== undefined) setDifferentialInDB(!!fp.differentialInDB);
@@ -4438,7 +4458,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     if (service.id === 'differential' && !differentialApplicable) return false;
                     // Full Timing Chain Replacement only shows for chain engines that
                     // have a real price (migration 051); never as an unpriced quote card.
-                    if (service.id === 'timing_chain_full' && !fleetPricesRaw['timing_chain_full']) return false;
+                    if (service.id === 'timing_chain_full' && (vehicleTimingDrive !== 'chain' || !fleetPricesRaw['timing_chain_full'])) return false;
                     // On chain engines the priced 'Full Timing Chain Replacement' card
                     // replaces the generic 'Timing Chain' quote card — don't show both.
                     if (service.id === 'timing' && vehicleTimingDrive === 'chain' && fleetPricesRaw['timing_chain_full']) return false;

@@ -6466,6 +6466,9 @@ const FLEET_SERVICE_TO_SLUG: Record<string, string> = {
   cabin_filter:       'cabin_air_filter',
   transmission:       'transmission_filter',
 };
+// Belt (dry or oil-bathed) or chain; null when the engine has neither or we don't know.
+const timingKind = (t: unknown): 'belt' | 'chain' | null => t === 'chain' ? 'chain' : t === 'belt' || t === 'wet_belt' ? 'belt' : null;
+
 app.get('/api/fleet-prices', async (req, res) => {
   try {
     const rego = req.query.rego ? String(req.query.rego).toUpperCase().trim() : null;
@@ -6488,6 +6491,8 @@ app.get('/api/fleet-prices', async (req, res) => {
     // Weaker hint than confirmedSubmodel: the registry's SubModel string for
     // this plate (never customer-confirmed, so only used to rank candidates).
     let variantHint: string | null = null;
+    // Belt or chain according to the variant the customer picked.
+    let pickedDrive: 'belt' | 'chain' | null = null;
 
     if (vehicleModelIdParam) {
       // Fast path — customer confirmed their exact variant, skip the fuzzy lookup
@@ -6498,12 +6503,14 @@ app.get('/api/fleet-prices', async (req, res) => {
         .single();
       // A variant only counts for a car of the same make. Anything else is left over from the
       // car viewed before this one: it would misprice this car and relabel it.
-      const { data: car } = rego ? await supabase.from('vehicles').select('make').eq('rego', rego).maybeSingle() : { data: null };
+      const { data: car } = rego ? await supabase.from('vehicles').select('make, year').eq('rego', rego).maybeSingle() : { data: null };
       const sameMake = !car?.make || !vm?.make || normalizeMake(car.make).toLowerCase() === normalizeMake(vm.make).toLowerCase();
       if (vm && sameMake) {
         vmRows = [vm];
-        custVehicle = { make: vm.make, model: vm.model, year: vm.year_from ?? undefined };
+        // The car's own year: the variant's first year can belong to an older engine.
+        custVehicle = { make: vm.make, model: vm.model, year: car?.year ?? vm.year_from ?? undefined };
         confirmedSubmodel = vm.submodel || null;
+        pickedDrive = timingKind(vm.timing_drive);
         // Persist the confirmation onto the vehicle record so every later
         // quote for this rego (any session, mechanic-side, refetches that
         // omit vehicleModelId) resolves via the variant hint instead of
@@ -6541,7 +6548,7 @@ app.get('/api/fleet-prices', async (req, res) => {
           q = q.lte('year_from', cv.year)
                .or(`year_to.is.null,year_to.gte.${cv.year}`);
         }
-        const { data } = await q.limit(1);
+        const { data } = await q.limit(40);
         return data as any[] | null;
       };
 
@@ -6573,7 +6580,7 @@ app.get('/api/fleet-prices', async (req, res) => {
           if (withYear && custVehicle.year)
             q = q.lte('year_from', custVehicle.year).or(`year_to.is.null,year_to.gte.${custVehicle.year}`);
           if (submodelPat) q = q.ilike('submodel', submodelPat);
-          const { data } = await q.limit(1);
+          const { data } = await q.limit(40);
           return data as any[] | null;
         };
         const queryAlias = async (modelPat: string, withYear: boolean, submodelPat?: string) => {
@@ -6584,7 +6591,7 @@ app.get('/api/fleet-prices', async (req, res) => {
           if (withYear && custVehicle.year)
             q = q.lte('year_from', custVehicle.year).or(`year_to.is.null,year_to.gte.${custVehicle.year}`);
           if (submodelPat) q = q.ilike('alias_variant', submodelPat);
-          const { data } = await q.limit(1);
+          const { data } = await q.limit(40);
           return (data as any[] | null)?.map(r => ({ ...r.fleet_vehicles, vehicle_id: r.vehicle_id })) ?? null;
         };
 
@@ -6626,7 +6633,7 @@ app.get('/api/fleet-prices', async (req, res) => {
               q = q.lte('year_from', custVehicle.year).or(`year_to.is.null,year_to.gte.${custVehicle.year}`);
             const { data } = await q.limit(40);
             const rows = (data as any[]) ?? [];
-            let best: any = null, bestScore = 0;
+            let best: any[] = [], bestScore = 0;
             for (const r of rows) {
               const text = [r.submodel, r.notes, ...(r.ef_vehicle_aliases ?? []).flatMap((a: any) => [a.alias_variant, a.engine_code])]
                 .filter(Boolean).join(' ').toLowerCase();
@@ -6638,9 +6645,10 @@ app.get('/api/fleet-prices', async (req, res) => {
                 score += /^\d\.\d$/.test(t) ? 4 : /^(tfsi|tsi|tdi|fsi|mpi|hdi|crdi|gdi|t-gdi)$/.test(t) ? 2 : 1.5;
               }
               if (wantsAwd) score += isAwd ? 4 : -4;
-              if (score > bestScore) { best = r; bestScore = score; }
+              if (score > bestScore) { best = [r]; bestScore = score; }
+              else if (score > 0 && score === bestScore) best.push(r);
             }
-            if (best) return [{ vehicle_id: best.vehicle_id, engine_family_id: best.engine_family_id, body_type: best.body_type, drivetrain: best.drivetrain }];
+            if (best.length) return best.map(r => ({ vehicle_id: r.vehicle_id, engine_family_id: r.engine_family_id, body_type: r.body_type, drivetrain: r.drivetrain }));
           }
           return null;
         };
@@ -6664,6 +6672,16 @@ app.get('/api/fleet-prices', async (req, res) => {
         if (!fvRows?.length) fvRows = await tryTier();
 
         if (fvRows?.length) {
+          const { data: kinds, error: kindErr } = await supabase.from('engine_families')
+            .select('family_id, timing_type').in('family_id', [...new Set(fvRows.map(r => r.engine_family_id))]);
+          if (kindErr) throw new Error(kindErr.message);
+          const kindOf = new Map((kinds ?? []).map((k: any) => [k.family_id, timingKind(k.timing_type)]));
+          // The picked variant narrows a mixed list to the engines that match it.
+          const matching = pickedDrive ? fvRows.filter(r => kindOf.get(r.engine_family_id) === pickedDrive) : [];
+          const candidates = matching.length ? matching : fvRows;
+          const drives = new Set(candidates.map(r => kindOf.get(r.engine_family_id)).filter(Boolean));
+          const driveUnsure = drives.size > 1 || (!!pickedDrive && drives.size === 1 && !drives.has(pickedDrive));
+          fvRows = candidates;
           const efFamilyId: string = fvRows[0].engine_family_id;
           const matchedVehicleId: string | undefined = (fvRows[0] as any).vehicle_id;
 
@@ -6950,9 +6968,10 @@ app.get('/api/fleet-prices', async (req, res) => {
           }
 
           // Timing drive from engine_family timing_type
-          const efTimingDrive = ef?.timing_type === 'chain' ? 'chain'
-            : (ef?.timing_type === 'belt' || ef?.timing_type === 'wet_belt') ? 'belt'
-            : null;
+          const efTimingDrive = driveUnsure ? null : timingKind(ef?.timing_type);
+          // A belt price only for a belt engine, a chain price only for a chain engine.
+          if (efTimingDrive !== 'belt') delete efPrices['timing'];
+          if (efTimingDrive !== 'chain') delete efPrices['timing_chain_full'];
 
           // NOTE: No timing-chain or water-pump fabrication here.
           // Timing chains have no scheduled replacement and both jobs are
@@ -7014,7 +7033,7 @@ app.get('/api/fleet-prices', async (req, res) => {
             shopFee: efShopFee,
             vehicleOilType: ef?.oil_spec || '',
             waterPumpRecommended: efWPRec,
-            waterPumpInDB: efTimingDrive != null,
+            waterPumpInDB: efTimingDrive != null || driveUnsure,
             // Prefer the real per-engine water-pump price (water_pump_standalone
             // ef_parts_data) when present; fall back to a generic estimate.
             waterPump: efWPRec ? (efPrices['water_pump'] ? {
@@ -7029,7 +7048,7 @@ app.get('/api/fleet-prices', async (req, res) => {
             transIntervalKm,
             // Manufacturer cambelt interval (belt engines) — used to frame the
             // water-pump "replace at each timing service" recommendation. Null on chains.
-            timingIntervalKm: ef?.cambelt_interval_km ?? null,
+            timingIntervalKm: efTimingDrive === 'belt' ? ef?.cambelt_interval_km ?? null : null,
             differentialInDB: !!diffSpec,
             differentialApplicable,
             fromEngineFamily: true,
@@ -7072,7 +7091,8 @@ app.get('/api/fleet-prices', async (req, res) => {
       }
     }
     const vehicleId: string = vmRows[0].id;
-    let timingDrive: string | null = vmRows[0].timing_drive ?? null;
+    const mixedDrives = new Set(vmRows.map(r => timingKind(r.timing_drive)).filter(Boolean)).size > 1;
+    let timingDrive: string | null = mixedDrives ? null : vmRows[0].timing_drive ?? null;
 
     // 3. Fetch all relevant category IDs in one query
     const slugs = Object.values(FLEET_SERVICE_TO_SLUG);
@@ -7168,7 +7188,7 @@ app.get('/api/fleet-prices', async (req, res) => {
 
     const oilCapacity = Number(specRes.data?.oil_capacity_litres) || OIL_CHANGE_DEFAULT_LITRES;
     // Fall back to vehicle_specs.cambelt_or_chain if vehicle_models didn't carry timing_drive
-    if (!timingDrive && specRes.data?.cambelt_or_chain) {
+    if (!timingDrive && !mixedDrives && specRes.data?.cambelt_or_chain) {
       const raw = String(specRes.data.cambelt_or_chain).toLowerCase();
       if (raw.includes('belt')) timingDrive = 'belt';
       else if (raw.includes('chain')) timingDrive = 'chain';
@@ -7409,6 +7429,7 @@ app.get('/api/fleet-prices', async (req, res) => {
       (p as any).shopFee = shopFeeResolved;
     }
 
+    if (timingDrive === 'chain' || mixedDrives) delete prices['timing'];
     res.json({
       prices, timingDrive, vehicleId,
       shopFee: shopFee,
