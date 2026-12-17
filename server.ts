@@ -198,6 +198,130 @@ function getSupabaseAdmin() {
   return createSupabaseClient(url, key);
 }
 
+// ── Customer session ────────────────────────────────────────
+// Customers have no Supabase session. Proving who they are (emailed code, sign-in link or
+// passkey) returns a signed `customerToken`, which the web and iOS apps send back as
+// `Authorization: Bearer …`. Customer routes take the owner id from that token and never
+// from the request, so knowing someone's plate or owner id gets you nothing.
+//   • 30 days, renewed through the X-Customer-Token response header while in use.
+//   • Tied to the account's sign-in email: changing the email signs out every other device.
+//   • 401 with code 'auth_required' means "verify again". A database problem is a 5xx, so
+//     it never signs anyone out.
+const CUSTOMER_TOKEN_TTL = 30 * 24 * 60 * 60 * 1000;
+const CUSTOMER_TOKEN_RENEW_BELOW = 15 * 24 * 60 * 60 * 1000;
+type CustomerSession = { ownerId: string; email: string };
+
+function sameEmail(a: unknown, b: unknown): boolean {
+  const x = String(a ?? '').trim().toLowerCase();
+  return !!x && x === String(b ?? '').trim().toLowerCase();
+}
+const likeExact = (v: string) => v.replace(/[\\%_]/g, '\\$&');   // ilike as a case-insensitive "equals"
+
+function makeCustomerToken(ownerId: string | null | undefined, email: string | null | undefined): string | null {
+  if (!ownerId || !email) return null;
+  return signAdmin({ kind: 'customer-session', oid: ownerId, email: email.trim().toLowerCase() }, CUSTOMER_TOKEN_TTL);
+}
+
+// The verified customer behind this request, or null. Throws if the database can't be read.
+async function readCustomerSession(req: express.Request, res: express.Response): Promise<CustomerSession | null> {
+  const token = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1]?.trim();
+  const d = token ? readSigned(token) : null;
+  if (!d || d.kind !== 'customer-session' || !d.oid) return null;
+  const supabase = getSupabaseAdmin();
+  if (!supabase) throw new Error('Database not configured');
+  const { data: profile, error } = await supabase.from('profiles').select('id, email').eq('id', d.oid).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!profile || !sameEmail(profile.email, d.email)) return null;
+  if (Number(d.exp) - Date.now() < CUSTOMER_TOKEN_RENEW_BELOW) {
+    const renewed = makeCustomerToken(profile.id, profile.email);
+    if (renewed) res.setHeader('X-Customer-Token', renewed);
+  }
+  return { ownerId: String(profile.id), email: String(profile.email) };
+}
+
+// Route guard: only a verified customer gets through.
+async function requireCustomer(req: express.Request, res: express.Response, next: express.NextFunction) {
+  try {
+    const session = await readCustomerSession(req, res);
+    if (!session) return res.status(401).json({ error: 'Please verify it\'s you to continue.', code: 'auth_required' });
+    res.setHeader('Cache-Control', 'private, no-store');
+    (req as any).customer = session;
+    next();
+  } catch (err) {
+    console.error('[customer auth]', err);
+    res.status(503).json({ error: 'Could not check your session. Please try again.' });
+  }
+}
+const customerOf = (req: express.Request): CustomerSession => (req as any).customer;
+
+// Is this vehicle owner the signed-in customer? Older sign-ins could leave one person with
+// two profiles, so a second profile with the same email counts as the same customer.
+async function isCustomersOwnerId(supabase: any, c: CustomerSession, vehicleOwnerId: string | null | undefined): Promise<boolean> {
+  if (!vehicleOwnerId) return false;
+  if (String(vehicleOwnerId) === c.ownerId) return true;
+  const { data, error } = await supabase.from('profiles').select('email').eq('id', vehicleOwnerId).maybeSingle();
+  if (error) throw new Error(error.message);
+  return sameEmail(data?.email, c.email);
+}
+// May this customer cancel, move or reply on this booking? Theirs by account or email, or a
+// job with neither on a car they own. Seeing a booking on their car isn't enough on its own.
+async function isCustomersBooking(supabase: any, c: CustomerSession, bookingId: unknown): Promise<boolean> {
+  const { data: b, error } = await supabase.from('bookings').select('customer_id, email, vehicle_rego').eq('id', String(bookingId)).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!b) return false;
+  if (sameEmail(b.email, c.email) || await isCustomersOwnerId(supabase, c, b.customer_id)) return true;
+  return !b.customer_id && !b.email && !!b.vehicle_rego && customerOwnsPlate(supabase, c, b.vehicle_rego);
+}
+async function customerOwnsPlate(supabase: any, c: CustomerSession, rego: string): Promise<boolean> {
+  const { data, error } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).maybeSingle();
+  if (error) throw new Error(error.message);
+  return isCustomersOwnerId(supabase, c, data?.owner_id);
+}
+
+const GARAGE_FIELDS = 'rego, make, model, year, variant, mileage, thumbnail';
+async function garageOf(supabase: any, ownerId: string): Promise<any[]> {
+  const { data, error } = await supabase.from('vehicles').select(GARAGE_FIELDS).eq('owner_id', ownerId);
+  if (error) throw new Error(error.message);
+  return data ?? [];
+}
+
+function withoutContact(b: any) {
+  const { customer_name: _n, customer_phone: _p, email: _e, ...rest } = b;
+  if (!rest.quote_items?.meta?.billTo) return rest;
+  const { billTo: _b, ...meta } = rest.quote_items.meta;
+  return { ...rest, quote_items: { ...rest.quote_items, meta } };
+}
+
+// Bookings the customer made, plus any on a car they own now (walk-ins and phone quotes have
+// no customer id). A booking another account made on the car before it changed hands stays private.
+async function customerBookings(supabase: any, c: CustomerSession, columns = '*'): Promise<any[]> {
+  const regos = (await garageOf(supabase, c.ownerId)).map(v => v.rego);
+  const none = Promise.resolve({ data: [] as any[], error: null as any });
+  const [mine, onMyCars] = await Promise.all([
+    supabase.from('bookings').select(columns).eq('customer_id', c.ownerId),
+    regos.length ? supabase.from('bookings').select(columns).in('vehicle_rego', regos) : none,
+  ]);
+  if (mine.error || onMyCars.error) throw new Error((mine.error || onMyCars.error).message);
+  const byId = new Map<string, any>((mine.data ?? []).map((b: any) => [b.id, b]));
+  for (const b of onMyCars.data ?? []) {
+    if (String(b.customer_id) === c.ownerId || sameEmail(b.email, c.email)) byId.set(b.id, b);
+    // Anyone can add a plate that has no account yet, so a job the workshop booked for somebody
+    // else's email shows up without that person's contact details.
+    else if (!b.customer_id) byId.set(b.id, withoutContact(b));
+  }
+  return [...byId.values()].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+}
+
+// Everything the apps need after a customer proves they own `email`.
+async function customerSignIn(supabase: any, profile: { id: string; email: string; name?: string | null; phone?: string | null }) {
+  return {
+    email: profile.email, name: profile.name ?? null, phone: profile.phone ?? null, ownerId: profile.id,
+    vehicles: await garageOf(supabase, profile.id),
+    customerToken: makeCustomerToken(profile.id, profile.email),
+    pkGrant: customerPasskeyGrant(profile.email),
+  };
+}
+
 // Services that never get the workshop's shop fee (freight/sundries/consumables)
 // added to their total: Standard/Gold Service already carry their own $10 freight
 // line, Diagnostic Inspection and PPI are fixed flat fees, and Transmission/
@@ -361,27 +485,29 @@ function parseUADeviceName(ua: string): string {
   return [os, browser].filter(Boolean).join(', ') || 'Unknown device';
 }
 
-// ── OTP ─────────────────────────────────────────────────────────────────────
-// In-memory store: key = uppercase rego, value = { code, expiresAt }
-const otpStore = new Map<string, { code: string; expiresAt: number }>();
-
-// Magic-link tokens for customer verification: token -> { rego, expiresAt }
-// Stateless signed magic tokens (work across serverless instances — no shared memory)
+// Magic-link tokens for customer verification.
+// Stateless signed magic tokens (work across serverless instances — no shared memory).
+// `email` is the address the link was sent to: the link only signs in to the account with
+// that email, so it stops working if the car changes hands.
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
 const MAGIC_SECRET = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.ADMIN_PASSWORD || 'torqued-magic-secret';
-function makeMagicToken(rego: string, ttlMs: number = 15 * 60 * 1000, extra?: { resumeDraftId?: string }): string {
+function makeMagicToken(rego: string, ttlMs: number = 15 * 60 * 1000, extra?: { resumeDraftId?: string; email?: string }): string {
   const payload = Buffer.from(JSON.stringify({ rego, exp: Date.now() + ttlMs, ...extra })).toString('base64url');
   const sig = crypto.createHmac('sha256', MAGIC_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
-function readMagicToken(token: string): { rego: string; resumeDraftId?: string } | null {
+function readMagicToken(token: string): { rego: string; resumeDraftId?: string; email?: string } | null {
   try {
     const [payload, sig] = token.split('.');
     if (!payload || !sig) return null;
     const expect = crypto.createHmac('sha256', MAGIC_SECRET).update(payload).digest('base64url');
-    if (sig !== expect) return null;
+    if (!safeEqual(sig, expect)) return null;
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString());
-    if (Date.now() > data.exp) return null;
-    return { rego: data.rego, resumeDraftId: data.resumeDraftId };
+    if (data.kind || !data.rego || !(Date.now() <= data.exp)) return null;   // `kind`: some other signed token
+    return { rego: data.rego, resumeDraftId: data.resumeDraftId, email: data.email };
   } catch { return null; }
 }
 
@@ -431,9 +557,9 @@ ${appLink ? `<p style="margin:14px 0 0;font-family:${EMAIL_BODY_FONT};font-size:
 </td></tr>`);
 }
 
-// Create a magic token, email the link, and return delivery info (+ fallback link if email fails)
+// Create a magic token and email the link. The link itself never goes back to the caller.
 async function sendMagicLink(rego: string, email: string, origin: string, customerName?: string) {
-  const token = makeMagicToken(rego);
+  const token = makeMagicToken(rego, undefined, { email });
   const link = `${origin}/customer?vt=${token}`;
   const appLink = `torqued://verify?vt=${token}`;   // opens the iOS app if installed
   let delivered = false;
@@ -449,7 +575,7 @@ async function sendMagicLink(rego: string, email: string, origin: string, custom
       delivered = true;
     } catch (e) { console.warn('[magic] send failed:', (e as Error)?.message); }
   }
-  return { delivered, fallbackLink: delivered ? undefined : link };
+  return { delivered };
 }
 
 function maskEmail(email: string): string {
@@ -467,6 +593,17 @@ ${emailPara(`Enter this code to verify ownership of <strong style="color:${EMAIL
 <div style="display:inline-block;background:${EMAIL_RED};color:#fff;font-family:monospace;font-size:38px;font-weight:900;letter-spacing:10px;padding:16px 28px;border-radius:14px;margin:4px 0 20px;">${code}</div>
 <p style="margin:0;font-family:${EMAIL_BODY_FONT};font-size:12px;color:#aaa;">Expires in <strong>10 minutes</strong> &bull; one-time use only</p>
 <p style="margin:24px 0 0;font-family:${EMAIL_BODY_FONT};font-size:11px;color:#bbb;line-height:1.5;">Didn't request this? Someone entered your plate number. You can safely ignore this email.</p>
+</td></tr>`);
+}
+
+function generateCodeEmailHtml(code: string, copy: { badge: string; text: string; ignore: string }): string {
+  return emailWrap(`<tr><td style="padding:36px 32px;text-align:center;">
+<span style="display:inline-block;background:rgba(255,24,0,.08);color:${EMAIL_RED};font-size:9px;font-weight:900;letter-spacing:2px;text-transform:uppercase;padding:5px 12px;border-radius:6px;font-family:${EMAIL_BODY_FONT};">${copy.badge}</span>
+<div style="margin:18px 0 0;">${emailTitle('Your one-time code')}</div>
+${emailPara(copy.text)}
+<div style="display:inline-block;background:${EMAIL_RED};color:#fff;font-family:monospace;font-size:38px;font-weight:900;letter-spacing:10px;padding:16px 28px;border-radius:14px;margin:4px 0 20px;">${code}</div>
+<p style="margin:0;font-family:${EMAIL_BODY_FONT};font-size:12px;color:#aaa;">Expires in <strong>10 minutes</strong> &bull; one-time use only</p>
+<p style="margin:24px 0 0;font-family:${EMAIL_BODY_FONT};font-size:11px;color:#bbb;line-height:1.5;">${copy.ignore}</p>
 </td></tr>`);
 }
 
@@ -792,7 +929,7 @@ async function sweepAbandonedDrafts(): Promise<{ sent: number; scanned: number; 
     // resumeDraftId lets verify-link hand the frontend back everything needed
     // to resume exactly where they left off (jobs + chosen mechanic), instead
     // of just landing on the garage dashboard.
-    const link = `https://torqued.site/customer?vt=${makeMagicToken(d.rego, 7 * 24 * 60 * 60 * 1000, { resumeDraftId: d.id })}`;
+    const link = `https://torqued.site/customer?vt=${makeMagicToken(d.rego, 7 * 24 * 60 * 60 * 1000, { resumeDraftId: d.id, email: d.customer_email })}`;
     try {
       await transporter.sendMail({
         from: MAIL_FROM(),
@@ -914,23 +1051,13 @@ app.get('/api/quote/:bookingId', async (req, res) => {
   }
 });
 
-// GET /api/customer/bookings — all bookings for a customer (by ownerId and/or rego list). Single source of truth.
-app.get('/api/customer/bookings', async (req, res) => {
+// GET /api/customer/bookings — all bookings for the signed-in customer. Single source of truth.
+app.get('/api/customer/bookings', requireCustomer, async (req, res) => {
   try {
-    const ownerId = req.query.ownerId as string | undefined;
-    const regos = (req.query.regos as string | undefined)?.split(',').map(r => r.toUpperCase().trim()).filter(Boolean);
-    if (!ownerId && (!regos || regos.length === 0)) return res.json({ bookings: [] });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.json({ bookings: [] });
-    let q = supabase.from('bookings').select('*').order('created_at', { ascending: false });
-    if (ownerId && regos && regos.length) q = q.or(`customer_id.eq.${ownerId},vehicle_rego.in.(${regos.join(',')})`);
-    else if (ownerId) q = q.eq('customer_id', ownerId);
-    else if (regos) q = q.in('vehicle_rego', regos);
-    const { data, error } = await q;
-    if (error) return res.status(500).json({ error: error.message });
+    const supabase = getSupabaseAdmin()!;
+    const bookings = await customerBookings(supabase, customerOf(req));
 
     // Enrich each booking with mechanic profile data so the customer portal PDF is accurate
-    const bookings = data ?? [];
     const mechIds = [...new Set(bookings.map((b: any) => b.mechanic_id).filter(Boolean))];
     let mechMap: Record<string, any> = {};
     if (mechIds.length) {
@@ -959,7 +1086,7 @@ app.get('/api/customer/bookings', async (req, res) => {
     res.json({ bookings: enriched });
   } catch (err) {
     console.error('[customer/bookings]', err);
-    res.json({ bookings: [] });
+    res.status(500).json({ error: 'Could not load your bookings' });
   }
 });
 
@@ -1589,71 +1716,113 @@ app.get('/api/mechanic/jobs', async (req, res) => {
   }
 });
 
-// POST /api/customer/save-profile — save name/location/email for customer portal users (uses admin key, bypasses RLS)
-app.post('/api/customer/save-profile', async (req, res) => {
-  const { email, ownerId, name, homeLocation, email_update } = req.body as Record<string, string>;
-  if (!email && !ownerId) return res.json({ ok: false });
+// POST /api/customer/save-profile — save the signed-in customer's name/location.
+// The email is changed through /email-change below, once a code sent to it is confirmed.
+app.post('/api/customer/save-profile', requireCustomer, async (req, res) => {
+  const { name, homeLocation, email_update } = req.body as Record<string, string>;
   try {
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.json({ ok: false });
+    const { ownerId, email } = customerOf(req);
+    if (email_update && !sameEmail(email_update, email)) return res.status(400).json({ ok: false, error: 'Confirm the new email with a code first.' });
     const fields: Record<string, any> = {};
     if (name !== undefined) fields.name = name;
     if (homeLocation !== undefined) fields.home_location = homeLocation;
-    if (email_update && email_update.trim() && email_update !== email) fields.email = email_update.trim();
     if (Object.keys(fields).length === 0) return res.json({ ok: true });
-    let error: any = null;
-    let previousEmail: string | null = null;
-    if (ownerId) {
-      const { data: current, error: curErr } = await supabase.from('profiles').select('id, email').eq('id', ownerId).maybeSingle();
-      if (curErr) throw new Error(curErr.message);
-      previousEmail = current?.email ?? null;
-      if (fields.email) {
-        // One account per email: sign-in finds the account by it.
-        const { data: taken, error: takenErr } = await supabase.from('profiles').select('id').ilike('email', fields.email.replace(/[\\%_]/g, '\\$&')).neq('id', ownerId).limit(1);
-        if (takenErr) throw new Error(takenErr.message);
-        if (taken?.length) return res.json({ ok: false, error: 'Another Torqued account already uses that email.' });
-      }
-      // Existing account: only write what changed. (Sending the browser's copy of the email
-      // here used to undo an earlier email change.)
-      if (current) ({ error } = await supabase.from('profiles').update(fields).eq('id', ownerId));
-      else ({ error } = await supabase.from('profiles').upsert({ id: ownerId, ...(email ? { email } : {}), ...fields }, { onConflict: 'id', ignoreDuplicates: false }));
-    } else {
-      ({ error } = await (supabase.from('profiles').update(fields) as any).ilike('email', email.trim()));
-    }
-    if (error) { console.error('[save-profile]', error.message); return res.json({ ok: false, error: error.message }); }
-    // Also update Supabase auth email if changed
-    if (fields.email && ownerId) {
-      try { await supabase.auth.admin.updateUserById(ownerId, { email: fields.email }); } catch {}
-      // Customer passkeys are stored under the email, so they move with it.
-      if (previousEmail) {
-        const { error: pkErr } = await supabase.from('webauthn_credentials').update({ owner_ref: normRef('customer', fields.email) })
-          .eq('actor_type', 'customer').eq('owner_ref', normRef('customer', previousEmail));
-        if (pkErr) console.error('[save-profile] passkeys not moved:', pkErr.message);
-      }
-    }
-    // Still signed in under the new email (only if the caller had proved the old one).
-    const proved = await passkeyCaller(req, 'customer');
-    const pkGrant = fields.email && previousEmail && proved === normRef('customer', previousEmail) ? customerPasskeyGrant(fields.email) : null;
-    res.json({ ok: true, email: fields.email || null, pkGrant });
-  } catch (err) { console.error('[save-profile]', err); res.json({ ok: false }); }
+    const { error } = await getSupabaseAdmin()!.from('profiles').update(fields).eq('id', ownerId);
+    if (error) throw new Error(error.message);
+    res.json({ ok: true });
+  } catch (err) { console.error('[save-profile]', err); res.status(500).json({ ok: false, error: 'Could not save your profile.' }); }
 });
 
-// GET /api/customer/ppi-report?rego= — most recent completed PPI inspection for a vehicle
-app.get('/api/customer/ppi-report', async (req, res) => {
+const emailChangeKey = (ownerId: string) => `EMAIL:${ownerId}`;
+async function emailTakenByOther(supabase: any, email: string, ownerId: string): Promise<boolean> {
+  // One account per email: sign-in finds the account by it.
+  const { data, error } = await supabase.from('profiles').select('id').ilike('email', likeExact(email)).neq('id', ownerId).limit(1);
+  if (error) throw new Error(error.message);
+  return !!data?.length;
+}
+
+// POST /api/customer/email-change { email } — send a code to the NEW address. Nothing changes yet.
+app.post('/api/customer/email-change', requireCustomer, async (req, res) => {
+  try {
+    const { ownerId, email: current } = customerOf(req);
+    const email = String(req.body?.email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'That email doesn\'t look right.' });
+    if (sameEmail(email, current)) return res.status(400).json({ error: 'That is already your email.' });
+    const supabase = getSupabaseAdmin()!;
+    if (await emailTakenByOther(supabase, email, ownerId)) return res.status(409).json({ error: 'Another Torqued account already uses that email.' });
+    const sent = await sendAccountCode(supabase, emailChangeKey(ownerId), email, {
+      badge: 'EMAIL CHANGE', text: 'Enter this code in My Profile to use this email for your Torqued account:',
+      ignore: 'Didn\'t ask for this? Ignore this email and nothing will change.',
+    });
+    if (sent.ok === false) return res.status(sent.status).json({ error: sent.error });
+    res.json({ success: true, email });
+  } catch (err) {
+    console.error('[customer/email-change]', err);
+    res.status(500).json({ error: 'Could not send the code. Please try again.' });
+  }
+});
+
+// POST /api/customer/email-change/confirm { code } — the code sent to the new address proves
+// the customer can read it, so switch over. Every other device is signed out (the session is
+// tied to the email); this one gets a new session back.
+app.post('/api/customer/email-change/confirm', requireCustomer, async (req, res) => {
+  try {
+    const { ownerId, email: previous } = customerOf(req);
+    const supabase = getSupabaseAdmin()!;
+    const check = await checkCustomerCode(supabase, emailChangeKey(ownerId), String(req.body?.code || '').trim());
+    if (check.ok === false) return res.status(check.status).json({ error: check.error });
+    const email = check.email;
+    if (await emailTakenByOther(supabase, email, ownerId)) return res.status(409).json({ error: 'Another Torqued account already uses that email.' });
+    const { data: saved, error } = await supabase.from('profiles').update({ email }).eq('id', ownerId).select('id, email, name, phone').maybeSingle();
+    if (error || !saved) throw new Error(error?.message || 'profile not found');
+    const { error: authErr } = await supabase.auth.admin.updateUserById(ownerId, { email });
+    if (authErr) console.error('[customer/email-change] auth email not updated:', authErr.message);
+    // Customer passkeys are stored under the email, so they move with it.
+    const { error: pkErr } = await supabase.from('webauthn_credentials').update({ owner_ref: normRef('customer', email) })
+      .eq('actor_type', 'customer').eq('owner_ref', normRef('customer', previous));
+    if (pkErr) console.error('[customer/email-change] passkeys not moved:', pkErr.message);
+    // Tell the old address, in case it wasn't them.
+    await getMailTransporter()?.sendMail({
+      from: MAIL_FROM(), to: previous, subject: 'Your Torqued email was changed',
+      html: emailWrap(`<tr><td style="padding:36px 32px;">
+${emailTitle('Your email was changed')}
+${emailGreeting(saved.name)}
+${emailPara(`Your Torqued account now signs in with <strong>${maskEmail(email)}</strong>.`)}
+${emailPara('If this wasn\'t you, reply to this email straight away and we\'ll help you get your account back.')}
+</td></tr>`),
+    }).catch(e => console.warn('[customer/email-change] notice failed:', e?.message));
+    res.json({ success: true, email, customerToken: makeCustomerToken(ownerId, email), pkGrant: customerPasskeyGrant(email) });
+  } catch (err) {
+    console.error('[customer/email-change/confirm]', err);
+    res.status(500).json({ error: 'Could not change your email. Please try again.' });
+  }
+});
+
+// GET /api/customer/ppi-report?rego= — latest completed inspection, for a customer who owns the
+// car or has a completed inspection booking on it (a buyer doesn't own it yet). The name and
+// email on a report only ever go back to that email.
+app.get('/api/customer/ppi-report', requireCustomer, async (req, res) => {
   const rego = String(req.query.rego || '').toUpperCase().trim();
   if (!rego) return res.json({ ppi: null });
   try {
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.json({ ppi: null });
-    const { data } = await supabase.from('ppi_inspections')
-      .select('*')
-      .eq('rego', rego)
-      .eq('status', 'completed')
-      .order('completed_at', { ascending: false })
-      .limit(1)
-      .single();
-    res.json({ ppi: data || null });
-  } catch { res.json({ ppi: null }); }
+    const supabase = getSupabaseAdmin()!;
+    const session = customerOf(req);
+    const { data, error } = await supabase.from('ppi_inspections').select('*')
+      .eq('rego', rego).eq('status', 'completed').order('completed_at', { ascending: false }).limit(20);
+    if (error) throw new Error(error.message);
+    const theirs = (data ?? []).find((p: any) => sameEmail(p.customer_email, session.email));
+    if (theirs) return res.json({ ppi: theirs });
+    const entitled = !!data?.length && (await customerOwnsPlate(supabase, session, rego)
+      || (await customerBookings(supabase, session, 'id, customer_id, email, status, vehicle_rego, service_ids, created_at'))
+        .some(b => b.vehicle_rego === rego && b.status === 'completed' && (b.service_ids ?? []).includes('ppi')
+          && (String(b.customer_id) === session.ownerId || sameEmail(b.email, session.email))));
+    if (!entitled) return res.json({ ppi: null });
+    const { customer_name: _n, customer_email: _e, ...report } = data![0];
+    res.json({ ppi: report });
+  } catch (err) {
+    console.error('[customer/ppi-report]', err);
+    res.status(500).json({ error: 'Could not load the report' });
+  }
 });
 
 // GET /api/mechanic/customer-lookup?mechanicId=&rego= — most recent customer info for a rego
@@ -1738,20 +1907,24 @@ async function passkeyCaller(req: express.Request, actorType: string): Promise<s
   return null;
 }
 
-// Every owner_ref a sign-in attempt could match. Customers may type a plate:
-// resolve it to the owner's email (current keying) and keep the plate (legacy keying).
+// Customer passkeys from before passkeys v2 (27 Nov 2026) were saved without any proof of
+// sign-in, and some are keyed by plate, so anyone could have added one for someone else's
+// car. They no longer open a garage: the customer uses the emailed code and adds a new one.
+const CUSTOMER_PASSKEY_PROOF_SINCE = Date.parse('2026-11-27T11:00:00Z');
+const customerPasskeyTrusted = (cred: any): boolean =>
+  String(cred.owner_ref).includes('@') && Date.parse(cred.created_at) >= CUSTOMER_PASSKEY_PROOF_SINCE;
+
+// The owner_ref a sign-in attempt is for. Customers may type a plate: resolve it to the
+// owner's email, which is what passkeys are stored under.
 async function passkeyRefsFor(supabase: any, actorType: string, ownerRef: any): Promise<string[]> {
   const ref = normRef(actorType, ownerRef);
   if (!ref) return [];
   if (actorType !== 'customer' || ref.includes('@')) return [ref];
   const plate = ref.toUpperCase().replace(/\s+/g, '');
-  const refs = [plate.toLowerCase()];
   const { data: v } = await supabase.from('vehicles').select('owner_id').eq('rego', plate).maybeSingle();
-  if (v?.owner_id) {
-    const { data: p } = await supabase.from('profiles').select('email').eq('id', v.owner_id).maybeSingle();
-    if (p?.email) refs.push(normRef('customer', p.email));
-  }
-  return refs;
+  if (!v?.owner_id) return [];
+  const { data: p } = await supabase.from('profiles').select('email').eq('id', v.owner_id).maybeSingle();
+  return p?.email ? [normRef('customer', p.email)] : [];
 }
 
 // GET /api/passkey/has — does this account (email, or a customer's plate) have a passkey?
@@ -1762,8 +1935,8 @@ app.get('/api/passkey/has', async (req, res) => {
     if (!supabase || !PASSKEY_ACTORS.includes(actorType as PasskeyActor) || !req.query.ownerRef) return res.json({ has: false });
     const refs = await passkeyRefsFor(supabase, actorType, req.query.ownerRef);
     if (!refs.length) return res.json({ has: false });
-    const { data } = await supabase.from('webauthn_credentials').select('credential_id').eq('actor_type', actorType).in('owner_ref', refs).limit(1);
-    res.json({ has: !!(data && data.length) });
+    const { data } = await supabase.from('webauthn_credentials').select('credential_id, owner_ref, created_at').eq('actor_type', actorType).in('owner_ref', refs);
+    res.json({ has: (data ?? []).some((c: any) => actorType !== 'customer' || customerPasskeyTrusted(c)) });
   } catch { res.json({ has: false }); }
 });
 
@@ -1850,8 +2023,9 @@ app.post('/api/passkey/auth-options', async (req, res) => {
     if (ownerRef) {
       const refs = await passkeyRefsFor(supabase, actorType, ownerRef);
       if (refs.length) {
-        const { data: creds } = await supabase.from('webauthn_credentials').select('credential_id').eq('actor_type', actorType).in('owner_ref', refs);
-        if (creds?.length) allow = creds.map((c: any) => ({ id: c.credential_id }));
+        const { data: creds } = await supabase.from('webauthn_credentials').select('credential_id, owner_ref, created_at').eq('actor_type', actorType).in('owner_ref', refs);
+        const usable = (creds ?? []).filter((c: any) => actorType !== 'customer' || customerPasskeyTrusted(c));
+        if (usable.length) allow = usable.map((c: any) => ({ id: c.credential_id }));
       }
     }
     const options = await generateAuthenticationOptions({ rpID: rp.rpID, userVerification: 'preferred', allowCredentials: allow, timeout: 120000 });
@@ -1900,34 +2074,18 @@ app.post('/api/passkey/auth-verify', async (req, res) => {
       if (linkErr || !link?.properties?.hashed_token) return res.status(500).json({ error: 'Signed in with your passkey, but the session could not be started — use your password this time.' });
       return res.json({ success: true, actorType: 'mechanic', email: cred.owner_ref, tokenHash: link.properties.hashed_token });
     }
-    // customer — keyed by email (current) or plate (legacy)
-    let email: string | null = null, ownerId: string | null = null, vehicles: any[] = [], rego = '';
-    const ownerRef = String(cred.owner_ref);
-    if (ownerRef.includes('@')) {
-      const { data: found, error: findErr } = await supabase.from('profiles').select('id, email, role').ilike('email', ownerRef.replace(/[\\%_]/g, '\\$&')).limit(5);
-      if (findErr) throw new Error(findErr.message);
-      const profile = (found ?? []).find((p: any) => p.role === 'customer') || found?.[0];
-      if (profile) { ownerId = profile.id; email = profile.email; }
-    } else {
-      const { data: vehicle } = await supabase.from('vehicles').select('owner_id').eq('rego', ownerRef.toUpperCase()).maybeSingle();
-      rego = ownerRef.toUpperCase();
-      if (vehicle?.owner_id) {
-        ownerId = vehicle.owner_id;
-        const { data: p } = await supabase.from('profiles').select('email').eq('id', ownerId).maybeSingle();
-        email = p?.email ?? null;
-      }
-    }
+    // customer — keyed by email
+    if (!customerPasskeyTrusted(cred)) return res.status(403).json({ error: 'This passkey is from an older version of Torqued. Use the emailed code this time, then add a new passkey in Profile.' });
+    const { data: found, error: findErr } = await supabase.from('profiles').select('id, email, name, phone, role').ilike('email', likeExact(String(cred.owner_ref))).limit(5);
+    if (findErr) throw new Error(findErr.message);
+    const profile = (found ?? []).find((p: any) => p.role === 'customer') || found?.[0];
     // A passkey left over from an old email has no account behind it. Signing in anyway
     // would show an empty garage, so say what happened instead.
-    if (!ownerId) return res.status(404).json({ error: 'This passkey belongs to an old email that no longer has a Torqued account. Use the emailed code this time, then add a new passkey in Profile.' });
-    {
-      const { data: rows, error: carErr } = await supabase.from('vehicles').select('rego, make, model, year, variant, mileage, thumbnail').eq('owner_id', ownerId);
-      if (carErr) throw new Error(carErr.message);
-      vehicles = rows ?? [];
-      rego = vehicles[0]?.rego ?? rego;
-    }
+    if (!profile) return res.status(404).json({ error: 'This passkey belongs to an old email that no longer has a Torqued account. Use the emailed code this time, then add a new passkey in Profile.' });
+    const account = await customerSignIn(supabase, profile);
+    const rego = account.vehicles[0]?.rego ?? '';
     // vt: short-lived token so the native app can finish signing in after web passkey auth
-    res.json({ success: true, actorType: 'customer', rego, email, ownerId, vehicles, vt: rego ? makeMagicToken(rego) : null, pkGrant: customerPasskeyGrant(email) });
+    res.json({ success: true, actorType: 'customer', rego, ...account, vt: rego ? makeMagicToken(rego, undefined, { email: profile.email }) : null });
   } catch (err: any) {
     console.error('[passkey/auth-verify]', err?.message || err);
     res.status(400).json({ error: 'Passkey sign-in failed — please try again.' });
@@ -2168,11 +2326,7 @@ app.post('/api/customer/check-plate', async (req, res) => {
     if (!ownerEmail) return res.json({ found: true, isNew: true });
 
     // Returning customer — send a 6-digit verification code (DB-backed, Vercel-safe)
-    const code = crypto.randomInt(100000, 999999).toString();
-    await supabase.from('customer_otps').upsert({
-      rego: formattedRego, code_hash: hashOtp(code), email: ownerEmail,
-      expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(), attempts: 0,
-    }, { onConflict: 'rego' });
+    const code = await issueCustomerCode(supabase, formattedRego, ownerEmail);
     const transporter = getMailTransporter();
     if (transporter) {
       await transporter.sendMail({
@@ -2333,8 +2487,9 @@ app.post('/api/customer/login-email', async (req, res) => {
     if (!profile) return res.status(404).json({ error: "No Torqued account found for that email." });
     const { data: veh } = await supabase.from('vehicles').select('rego').eq('owner_id', profile.id).limit(1).maybeSingle();
     if (!veh?.rego) return res.status(404).json({ error: 'No vehicle linked to that account yet.' });
-    const { delivered, fallbackLink } = await sendMagicLink(veh.rego, profile.email, getOrigin(req));
-    res.json({ sent: true, maskedEmail: maskEmail(profile.email), ...(delivered ? {} : { fallbackLink }) });
+    const { delivered } = await sendMagicLink(veh.rego, profile.email, getOrigin(req));
+    if (!delivered) return res.status(502).json({ error: 'We couldn\'t send the email just now. Please try again.' });
+    res.json({ sent: true, maskedEmail: maskEmail(profile.email) });
   } catch (err) {
     console.error('[login-email]', err);
     res.status(500).json({ error: 'Could not send link' });
@@ -2351,20 +2506,10 @@ app.get('/api/customer/verify-link', async (req, res) => {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
-    const { data: vehicle } = await supabase.from('vehicles').select('owner_id').eq('rego', entry.rego).single();
-    let email: string | null = null, ownerId: string | null = null, vehicles: any[] = [];
-    if (vehicle?.owner_id) {
-      ownerId = vehicle.owner_id;
-      const { data: profile } = await supabase.from('profiles').select('email').eq('id', ownerId).single();
-      email = profile?.email ?? null;
-      const { data: rows } = await supabase.from('vehicles')
-        .select('rego, make, model, year, variant, mileage, thumbnail').eq('owner_id', ownerId);
-      vehicles = rows ?? [];
-    }
-
     // Abandoned-booking recovery link — hand back everything needed to resume
     // exactly where the customer left off (jobs ticked + mechanic chosen).
     let resumeDraft: any = null;
+    let sentTo: string | null = entry.email ?? null;
     if (entry.resumeDraftId) {
       const { data: draft } = await supabase.from('draft_bookings')
         .select('service_ids, service_labels, mechanic_id, mechanic_name, estimated_total, customer_email, customer_name, status')
@@ -2375,13 +2520,25 @@ app.get('/api/customer/verify-link', async (req, res) => {
           mechanicId: draft.mechanic_id, mechanicName: draft.mechanic_name,
           estimatedTotal: draft.estimated_total,
         };
-        // Draft's own email/name is the reliable source — the vehicle may not
-        // be linked to an owner profile yet (e.g. a still-anonymous checkout).
-        if (!email) email = draft.customer_email;
       }
+      // Links emailed before they carried an address: the draft says where they went.
+      if (!sentTo) sentTo = draft?.customer_email ?? null;
     }
 
-    res.json({ success: true, rego: entry.rego, email, ownerId, vehicles, resumeDraft });
+    // The link proves one thing: whoever opened it can read the inbox it was sent to. So it
+    // signs in only when that is the owner's own email. Anyone can start a booking on
+    // someone else's plate, and that recovery link must not open the owner's garage.
+    const { data: vehicle, error: vehErr } = await supabase.from('vehicles').select('owner_id').eq('rego', entry.rego).maybeSingle();
+    if (vehErr) throw new Error(vehErr.message);
+    const { data: owner, error: ownErr } = vehicle?.owner_id
+      ? await supabase.from('profiles').select('id, email, name, phone').eq('id', vehicle.owner_id).maybeSingle()
+      : { data: null, error: null };
+    if (ownErr) throw new Error(ownErr.message);
+    if (owner && sameEmail(owner.email, sentTo)) {
+      return res.json({ success: true, rego: entry.rego, ...(await customerSignIn(supabase, owner)), resumeDraft });
+    }
+    if (!resumeDraft) return res.status(400).json({ error: 'This link is invalid or has expired. Please request a new one.' });
+    res.json({ success: true, rego: entry.rego, email: sentTo, ownerId: null, vehicles: [], customerToken: null, resumeDraft });
   } catch (err) {
     console.error('[verify-link]', err);
     res.status(500).json({ error: 'Verification failed' });
@@ -2427,16 +2584,94 @@ function otpRecordFailure(rego: string) {
   else g.n++;
 }
 
+// Create a 6-digit code (10 min) under `key`: a plate, or EMAIL:/CLAIM: for account changes.
+// `email` is where it's being sent, and is what the code proves access to.
+async function issueCustomerCode(supabase: any, key: string, email: string): Promise<string> {
+  const code = crypto.randomInt(100000, 1000000).toString();
+  const { error } = await supabase.from('customer_otps').upsert({
+    rego: key, code_hash: hashOtp(code), email,
+    expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(), attempts: 0,
+  }, { onConflict: 'rego' });
+  if (error) throw new Error(error.message);
+  return code;
+}
+
+// Check and use up a code. Returns the address it was sent to. 5 tries per code, counted in
+// the database before comparing, so parallel guesses can't get extra tries.
+type CodeCheck = { ok: true; email: string } | { ok: false; status: number; error: string };
+async function checkCustomerCode(supabase: any, key: string, code: string): Promise<CodeCheck> {
+  if (otpLockedOut(key)) return { ok: false, status: 429, error: 'Too many incorrect attempts. Please wait 15 minutes and try again.' };
+  const { data: otp, error } = await supabase.from('customer_otps').select('code_hash, email, expires_at, attempts').eq('rego', key).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!otp) {
+    otpRecordFailure(key);   // also limits guessing at the bypass code on plates with no code waiting
+    return { ok: false, status: 400, error: 'That code is no longer valid. Please request a new one.' };
+  }
+  const tries = otp.attempts ?? 0;
+  if (!(new Date(otp.expires_at).getTime() > Date.now()) || tries >= 5) {
+    await supabase.from('customer_otps').delete().eq('rego', key);
+    return tries >= 5 ? { ok: false, status: 429, error: 'Too many attempts. Please request a new code.' }
+      : { ok: false, status: 400, error: 'Code has expired. Please request a new one.' };
+  }
+  const { data: counted, error: cntErr } = await supabase.from('customer_otps').update({ attempts: tries + 1 })
+    .eq('rego', key).eq('code_hash', otp.code_hash).eq('attempts', tries).select('rego');
+  if (cntErr) throw new Error(cntErr.message);
+  if (!counted?.length) return { ok: false, status: 409, error: 'Please try that code again.' };
+  if (!safeEqual(otp.code_hash, hashOtp(code))) {
+    otpRecordFailure(key);
+    return { ok: false, status: 401, error: 'Incorrect code. Please try again.' };
+  }
+  await supabase.from('customer_otps').delete().eq('rego', key);
+  return { ok: true, email: String(otp.email || '') };
+}
+
+// Plate + code → the owner's account. The code must have gone to the owner's current email:
+// one requested before the car changed hands doesn't open the new owner's garage.
+type PlateSignIn = { ok: true; account: Awaited<ReturnType<typeof customerSignIn>> } | { ok: false; status: number; error: string };
+async function signInWithPlateCode(supabase: any, rego: string, code: string): Promise<PlateSignIn> {
+  let sentTo: string | null = null;
+  if (otpLockedOut(rego) || !isOtpBypass(code, rego)) {
+    const check = await checkCustomerCode(supabase, rego, code);
+    if (check.ok === false) return check;
+    sentTo = check.email;
+  }
+  const { data: vehicle, error: vehErr } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).maybeSingle();
+  if (vehErr) throw new Error(vehErr.message);
+  const { data: owner, error: ownErr } = vehicle?.owner_id
+    ? await supabase.from('profiles').select('id, email, name, phone').eq('id', vehicle.owner_id).maybeSingle()
+    : { data: null, error: null };
+  if (ownErr) throw new Error(ownErr.message);
+  if (!owner?.email || (sentTo !== null && !sameEmail(owner.email, sentTo))) {
+    return { ok: false, status: 400, error: 'That code is no longer valid. Please request a new one.' };
+  }
+  return { ok: true, account: await customerSignIn(supabase, owner) };
+}
+
+// Email a code for an account change (not a plate). At most one every 30 seconds per key.
+async function sendAccountCode(supabase: any, key: string, email: string, copy: { badge: string; text: string; ignore: string }): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  const { data: prior } = await supabase.from('customer_otps').select('expires_at').eq('rego', key).maybeSingle();
+  if (prior && new Date(prior.expires_at).getTime() - Date.now() > (10 * 60 - 30) * 1000) {
+    return { ok: false, status: 429, error: 'A code was just sent. Please wait a moment before asking for another.' };
+  }
+  const transporter = getMailTransporter();
+  if (!transporter) return { ok: false, status: 503, error: 'Email isn\'t available right now. Please try again later.' };
+  const code = await issueCustomerCode(supabase, key, email);
+  try {
+    await transporter.sendMail({ from: MAIL_FROM(), to: email, subject: `${code} is your Torqued verification code`, html: generateCodeEmailHtml(code, copy) });
+    return { ok: true };
+  } catch (e) {
+    console.warn('[account code] send failed:', (e as Error)?.message);
+    await supabase.from('customer_otps').delete().eq('rego', key);   // so they can retry straight away
+    return { ok: false, status: 502, error: 'We couldn\'t send the code. Check the address and try again.' };
+  }
+}
+
 // Generate + email a 6-digit verification code for a rego, DB-backed (customer_otps).
 // Used everywhere a customer needs to prove ownership of a plate — including brand-new
 // registrations — so the experience (and failure modes: expiry, domain, etc.) is
 // consistent instead of mixing in a magic-link email for just this one path.
 async function sendOtpCode(supabase: any, rego: string, email: string, customerName?: string) {
-  const code = crypto.randomInt(100000, 999999).toString();
-  await supabase.from('customer_otps').upsert({
-    rego, code_hash: hashOtp(code), email,
-    expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(), attempts: 0,
-  }, { onConflict: 'rego' });
+  const code = await issueCustomerCode(supabase, rego, email);
   const transporter = getMailTransporter();
   let delivered = false;
   if (transporter) {
@@ -2477,11 +2712,7 @@ app.post('/api/customer/send-code', async (req, res) => {
     }
     if (!rego || !ownerEmail) return res.status(404).json({ error: 'No Torqued account found for that detail.' });
 
-    const code = crypto.randomInt(100000, 999999).toString();
-    await supabase.from('customer_otps').upsert({
-      rego, code_hash: hashOtp(code), email: ownerEmail,
-      expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(), attempts: 0,
-    }, { onConflict: 'rego' });
+    const code = await issueCustomerCode(supabase, rego, ownerEmail);
 
     const transporter = getMailTransporter();
     if (transporter) {
@@ -2506,40 +2737,9 @@ app.post('/api/customer/verify-code', async (req, res) => {
     if (!rego || !code) return res.status(400).json({ error: 'rego and code are required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-
-    if (otpLockedOut(rego)) return res.status(429).json({ error: 'Too many incorrect attempts. Wait 15 minutes and try again.' });
-    const bypass = isOtpBypass(code, rego);
-    if (!bypass) {
-      const { data: otp } = await supabase.from('customer_otps').select('*').eq('rego', rego).single();
-      if (!otp) return res.status(400).json({ error: 'No code was sent for this plate. Request a new one.' });
-      if (new Date(otp.expires_at).getTime() < Date.now()) {
-        await supabase.from('customer_otps').delete().eq('rego', rego);
-        return res.status(400).json({ error: 'Code expired. Request a new one.' });
-      }
-      if ((otp.attempts ?? 0) >= 5) {
-        await supabase.from('customer_otps').delete().eq('rego', rego);
-        return res.status(429).json({ error: 'Too many attempts. Request a new code.' });
-      }
-      if (otp.code_hash !== hashOtp(code)) {
-        otpRecordFailure(rego);
-        await supabase.from('customer_otps').update({ attempts: (otp.attempts ?? 0) + 1 }).eq('rego', rego);
-        return res.status(401).json({ error: 'Incorrect code. Try again.' });
-      }
-      await supabase.from('customer_otps').delete().eq('rego', rego);
-    }
-
-    const { data: vehicle } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).single();
-    let email: string | null = null, name: string | null = null, phone: string | null = null,
-        ownerId: string | null = null, vehicles: any[] = [];
-    if (vehicle?.owner_id) {
-      ownerId = vehicle.owner_id;
-      const { data: profile } = await supabase.from('profiles').select('email, name, phone').eq('id', ownerId).single();
-      email = profile?.email ?? null; name = profile?.name ?? null; phone = profile?.phone ?? null;
-      const { data: rows } = await supabase.from('vehicles')
-        .select('rego, make, model, year, variant, mileage, thumbnail').eq('owner_id', ownerId);
-      vehicles = rows ?? [];
-    }
-    res.json({ success: true, rego, email, name, phone, ownerId, vehicles });
+    const r = await signInWithPlateCode(supabase, rego, code);
+    if (r.ok === false) return res.status(r.status).json({ error: r.error });
+    res.json({ success: true, rego, ...r.account });
   } catch (err) {
     console.error('[verify-code]', err);
     res.status(500).json({ error: 'Verification failed' });
@@ -2962,33 +3162,47 @@ async function notify(opts: { bookingId?: string; rego?: string; ownerId?: strin
   } catch (e) { console.warn('[notify]', (e as Error).message); }
 }
 
-// GET /api/customer/notifications — feed for a customer (by owner and/or rego list)
-app.get('/api/customer/notifications', async (req, res) => {
+// GET /api/customer/notifications — the signed-in customer's feed
+app.get('/api/customer/notifications', requireCustomer, async (req, res) => {
   try {
-    const ownerId = req.query.ownerId as string | undefined;
-    const regos = (req.query.regos as string | undefined)?.split(',').map(r => r.toUpperCase().trim()).filter(Boolean);
-    const supabase = getSupabaseAdmin();
-    if (!supabase || (!ownerId && !(regos && regos.length))) return res.json({ notifications: [] });
-    let q = supabase.from('notifications').select('*').order('created_at', { ascending: false }).limit(50);
-    if (ownerId && regos && regos.length) q = q.or(`owner_id.eq.${ownerId},rego.in.(${regos.join(',')})`);
-    else if (ownerId) q = q.eq('owner_id', ownerId);
-    else if (regos) q = q.in('rego', regos);
-    const { data } = await q;
-    res.json({ notifications: data ?? [] });
+    const supabase = getSupabaseAdmin()!;
+    const { ownerId } = customerOf(req);
+    const regos = (await garageOf(supabase, ownerId)).map(v => v.rego);
+    const latest = (q: any) => q.order('created_at', { ascending: false }).limit(50);
+    const [mine, onMyCars] = await Promise.all([
+      latest(supabase.from('notifications').select('*').eq('owner_id', ownerId)),
+      regos.length ? latest(supabase.from('notifications').select('*').is('owner_id', null).in('rego', regos)) : { data: [], error: null },
+    ]);
+    if (mine.error || onMyCars.error) throw new Error((mine.error || onMyCars.error).message);
+    const notifications = [...(mine.data ?? []), ...(onMyCars.data ?? [])]
+      .sort((a: any, b: any) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 50);
+    res.json({ notifications });
   } catch (err) {
     console.error('[notifications]', err);
-    res.json({ notifications: [] });
+    res.status(500).json({ error: 'Could not load notifications' });
   }
 });
 
+// Which notifications a customer may change: one of their own by id, or all of theirs.
+async function ownNotificationIds(supabase: any, c: CustomerSession, id: unknown): Promise<string[]> {
+  if (!id) {
+    const { data, error } = await supabase.from('notifications').select('id').eq('owner_id', c.ownerId);
+    if (error) throw new Error(error.message);
+    return (data ?? []).map((n: any) => n.id);
+  }
+  const { data: n, error } = await supabase.from('notifications').select('id, owner_id, rego').eq('id', String(id)).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!n) return [];
+  const mine = n.owner_id ? await isCustomersOwnerId(supabase, c, n.owner_id) : !!n.rego && await customerOwnsPlate(supabase, c, n.rego);
+  return mine ? [n.id] : [];
+}
+
 // POST /api/customer/notifications/read — mark one (or all for an owner) read
-app.post('/api/customer/notifications/read', async (req, res) => {
+app.post('/api/customer/notifications/read', requireCustomer, async (req, res) => {
   try {
-    const { id, ownerId } = req.body;
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    if (id) await supabase.from('notifications').update({ read: true }).eq('id', id);
-    else if (ownerId) await supabase.from('notifications').update({ read: true }).eq('owner_id', ownerId);
+    const supabase = getSupabaseAdmin()!;
+    const ids = await ownNotificationIds(supabase, customerOf(req), req.body?.id);
+    if (ids.length) await supabase.from('notifications').update({ read: true }).in('id', ids);
     res.json({ success: true });
   } catch (err) {
     console.error('[notifications/read]', err);
@@ -2997,10 +3211,11 @@ app.post('/api/customer/notifications/read', async (req, res) => {
 });
 
 // POST /api/customer/reply — customer replies to a mechanic message (emails the mechanic)
-app.post('/api/customer/reply', async (req, res) => {
+app.post('/api/customer/reply', requireCustomer, async (req, res) => {
   try {
     const { bookingId, message } = req.body;
     if (!bookingId || !message?.trim()) return res.status(400).json({ error: 'bookingId and message required' });
+    if (!(await isCustomersBooking(getSupabaseAdmin(), customerOf(req), bookingId))) return res.status(404).json({ error: 'Booking not found' });
     const ctx = await getBookingContext(bookingId);
     if (!ctx.mechanicEmail) return res.status(400).json({ error: 'No mechanic email on this job.' });
     const transporter = getMailTransporter();
@@ -4404,9 +4619,9 @@ function readSigned(token: string): any | null {
   try {
     const [body, sig] = token.split('.');
     if (!body || !sig) return null;
-    if (sig !== crypto.createHmac('sha256', MAGIC_SECRET).update(body).digest('base64url')) return null;
+    if (!safeEqual(sig, crypto.createHmac('sha256', MAGIC_SECRET).update(body).digest('base64url'))) return null;
     const data = JSON.parse(Buffer.from(body, 'base64url').toString());
-    if (Date.now() > data.exp) return null;
+    if (!(Date.now() <= data.exp)) return null;
     return data;
   } catch { return null; }
 }
@@ -7131,8 +7346,14 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
 // Has the customer's cars + service history + indicative pricing + nearby-mechanic count, and nudges to book.
 app.post('/api/ai/customer-assistant', async (req, res) => {
   try {
-    const { messages, ownerId, rego, lat, lng } = req.body;
+    const { messages, lat, lng } = req.body;
     if (!Array.isArray(messages) || messages.length === 0) return res.status(400).json({ error: 'messages required' });
+    // Cars, history and bookings are only read for a verified customer's own garage.
+    // Anyone else can still chat, without that context.
+    const session = await readCustomerSession(req, res);
+    const ownerId = session?.ownerId;
+    let rego: string | undefined = session && req.body.rego ? String(req.body.rego).toUpperCase().trim() : undefined;
+    if (session && rego && !(await customerOwnsPlate(getSupabaseAdmin(), session, rego))) rego = undefined;
     if (!process.env.ANTHROPIC_API_KEY) return res.status(503).json({ error: 'AI assistant not configured (add Anthropic API key).' });
 
     const supabase = getSupabaseAdmin();
@@ -8034,20 +8255,14 @@ Be direct and practical. No disclaimers.`;
 });
 
 // POST /api/customer/save-history — persist reviewed service-history records against vehicle + customer
-app.post('/api/customer/save-history', async (req, res) => {
+app.post('/api/customer/save-history', requireCustomer, async (req, res) => {
   try {
-    const { rego, ownerId, records } = req.body;
+    const { rego, records } = req.body;
     if (!rego || !Array.isArray(records) || records.length === 0) return res.status(400).json({ error: 'rego and records are required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-
-    const plate = String(rego).toUpperCase();
-    // Resolve owner from the vehicle if not supplied
-    let owner = ownerId || null;
-    if (!owner) {
-      const { data: v } = await supabase.from('vehicles').select('owner_id').eq('rego', plate).single();
-      owner = v?.owner_id ?? null;
-    }
+    const supabase = getSupabaseAdmin()!;
+    const plate = String(rego).toUpperCase().trim();
+    const owner = customerOf(req).ownerId;
+    if (!(await customerOwnsPlate(supabase, customerOf(req), plate))) return res.status(403).json({ error: 'That car isn\'t in your garage.' });
 
     const rows = records.map((r: any) => ({
       rego: plate, owner_id: owner,
@@ -8065,63 +8280,60 @@ app.post('/api/customer/save-history', async (req, res) => {
   }
 });
 
-// GET /api/customer/profile — name/email/phone for a customer (used by the iOS app greeting + profile editor)
-app.get('/api/customer/profile', async (req, res) => {
+// GET /api/customer/profile — the signed-in customer's name/email/phone
+app.get('/api/customer/profile', requireCustomer, async (req, res) => {
   try {
-    const ownerId = req.query.ownerId as string | undefined;
-    const rego = (req.query.rego as string | undefined)?.toUpperCase().trim();
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.json({});
-    let owner = ownerId || null;
-    if (!owner && rego) {
-      const { data: v } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).single();
-      owner = v?.owner_id ?? null;
-    }
-    if (!owner) return res.json({});
-    const { data: p } = await supabase.from('profiles').select('id, name, email, phone, home_location').eq('id', owner).single();
-    res.json({ ownerId: owner, name: p?.name ?? null, email: p?.email ?? null, phone: p?.phone ?? null, homeLocation: p?.home_location ?? null });
+    const { ownerId } = customerOf(req);
+    const { data: p, error } = await getSupabaseAdmin()!.from('profiles').select('name, email, phone, home_location').eq('id', ownerId).maybeSingle();
+    if (error) throw new Error(error.message);
+    res.json({ ownerId, name: p?.name ?? null, email: p?.email ?? null, phone: p?.phone ?? null, homeLocation: p?.home_location ?? null });
   } catch (err) {
     console.error('[customer/profile]', err);
-    res.json({});
+    res.status(500).json({ error: 'Could not load your profile' });
   }
 });
 
-// POST /api/customer/update-profile — customer edits their own name/email/phone (by ownerId or rego)
-app.post('/api/customer/update-profile', async (req, res) => {
+// POST /api/customer/update-profile — iOS: customer edits their own name/phone. A different email is
+// refused: it has to be confirmed with a code first (/api/customer/email-change).
+app.post('/api/customer/update-profile', requireCustomer, async (req, res) => {
   try {
-    const { ownerId, rego, name, email, phone } = req.body;
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    let owner = ownerId || null;
-    if (!owner && rego) {
-      const { data: v } = await supabase.from('vehicles').select('owner_id').eq('rego', String(rego).toUpperCase().trim()).single();
-      owner = v?.owner_id ?? null;
-    }
-    if (!owner) return res.status(400).json({ error: 'Could not resolve your account.' });
+    const { name, email, phone } = req.body;
+    const { ownerId, email: current } = customerOf(req);
+    const supabase = getSupabaseAdmin()!;
+    const newEmail = typeof email === 'string' && !!email.trim() && !sameEmail(email, current);
     const update: Record<string, any> = {};
     if (typeof name === 'string') update.name = name.trim();
-    if (typeof email === 'string' && email.trim()) update.email = email.trim();
     if (typeof phone === 'string') update.phone = phone.trim();
-    if (Object.keys(update).length === 0) return res.status(400).json({ error: 'Nothing to update' });
-    const { error } = await supabase.from('profiles').update(update).eq('id', owner);
-    if (error) return res.status(500).json({ error: error.message });
-    // Keep the auth email in sync if it changed
-    if (update.email) { try { await supabase.auth.admin.updateUserById(owner, { email: update.email }); } catch {} }
-    const { data: p } = await supabase.from('profiles').select('name, email, phone').eq('id', owner).single();
-    res.json({ success: true, ownerId: owner, name: p?.name ?? null, email: p?.email ?? null, phone: p?.phone ?? null });
+    if (Object.keys(update).length) {
+      const { error } = await supabase.from('profiles').update(update).eq('id', ownerId);
+      if (error) throw new Error(error.message);
+    } else if (!newEmail) return res.status(400).json({ error: 'Nothing to update' });
+    if (newEmail) return res.status(409).json({ code: 'email_code_required', error: 'Your name and phone are saved. To change your email, go to Profile on torqued.site: we\'ll send a code to the new address.' });
+    const { data: p } = await supabase.from('profiles').select('name, email, phone').eq('id', ownerId).maybeSingle();
+    res.json({ success: true, ownerId, name: p?.name ?? null, email: p?.email ?? null, phone: p?.phone ?? null });
   } catch (err) {
     console.error('[customer/update-profile]', err);
     res.status(500).json({ error: 'Could not update profile' });
   }
 });
 
+// A history record this customer may change: on a car they own, and not a workshop's own record.
+async function editableHistoryRecord(supabase: any, c: CustomerSession, id: unknown): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  const { data: r, error } = await supabase.from('vehicle_history').select('rego, source_type').eq('id', String(id)).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!r || !(await customerOwnsPlate(supabase, c, r.rego))) return { ok: false, status: 404, error: 'Record not found.' };
+  if (r.source_type === 'torqued_job') return { ok: false, status: 403, error: 'Torqued job records can\'t be changed.' };
+  return { ok: true };
+}
+
 // POST /api/customer/update-history — edit an imported/manual service-history row the customer owns
-app.post('/api/customer/update-history', async (req, res) => {
+app.post('/api/customer/update-history', requireCustomer, async (req, res) => {
   try {
     const { id, fields } = req.body;
     if (!id || !fields) return res.status(400).json({ error: 'id and fields are required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const supabase = getSupabaseAdmin()!;
+    const allowed = await editableHistoryRecord(supabase, customerOf(req), id);
+    if (allowed.ok === false) return res.status(allowed.status).json({ error: allowed.error });
     const update: Record<string, any> = {};
     if (fields.service !== undefined) update.work_done = fields.service;
     if (fields.date !== undefined) update.service_date = fields.date || null;
@@ -8139,15 +8351,13 @@ app.post('/api/customer/update-history', async (req, res) => {
 });
 
 // POST /api/customer/delete-history — remove an imported/manual service-history row
-app.post('/api/customer/delete-history', async (req, res) => {
+app.post('/api/customer/delete-history', requireCustomer, async (req, res) => {
   try {
     const { id } = req.body;
     if (!id) return res.status(400).json({ error: 'id is required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    // Guard: torqued_job records cannot be deleted
-    const { data: record } = await supabase.from('vehicle_history').select('source_type').eq('id', id).single();
-    if (record?.source_type === 'torqued_job') return res.status(403).json({ error: 'Torqued job records cannot be deleted.' });
+    const supabase = getSupabaseAdmin()!;
+    const allowed = await editableHistoryRecord(supabase, customerOf(req), id);
+    if (allowed.ok === false) return res.status(allowed.status).json({ error: allowed.error });
     const { error } = await supabase.from('vehicle_history').delete().eq('id', id);
     if (error) return res.status(500).json({ error: error.message });
     res.json({ success: true });
@@ -8158,14 +8368,12 @@ app.post('/api/customer/delete-history', async (req, res) => {
 });
 
 // POST /api/customer/notifications/dismiss — delete a single notification (the "clear" action)
-app.post('/api/customer/notifications/dismiss', async (req, res) => {
+app.post('/api/customer/notifications/dismiss', requireCustomer, async (req, res) => {
   try {
-    const { id, ownerId } = req.body;
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    if (id) await supabase.from('notifications').delete().eq('id', id);
-    else if (ownerId) await supabase.from('notifications').delete().eq('owner_id', ownerId);
-    else return res.status(400).json({ error: 'id or ownerId required' });
+    if (!req.body?.id && !req.body?.all && !req.body?.ownerId) return res.status(400).json({ error: 'id or all required' });
+    const supabase = getSupabaseAdmin()!;
+    const ids = await ownNotificationIds(supabase, customerOf(req), req.body?.id);
+    if (ids.length) await supabase.from('notifications').delete().in('id', ids);
     res.json({ success: true });
   } catch (err) {
     console.error('[notifications/dismiss]', err);
@@ -8286,12 +8494,13 @@ app.get('/api/booking/:id/detail', async (req, res) => {
 
 // POST /api/customer/request-cancellation — customer cancels a job; applies the mechanic's policy
 // (full refund if enough open-hours notice, else partial %) and processes the Stripe refund.
-app.post('/api/customer/request-cancellation', async (req, res) => {
+app.post('/api/customer/request-cancellation', requireCustomer, async (req, res) => {
   try {
     const { bookingId } = req.body;
     if (!bookingId) return res.status(400).json({ error: 'bookingId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    if (!(await isCustomersBooking(supabase, customerOf(req), bookingId))) return res.status(404).json({ error: 'Booking not found' });
     const { data: b } = await supabase.from('bookings').select('*').eq('id', bookingId).single();
     if (!b) return res.status(404).json({ error: 'Booking not found' });
     if (b.status === 'cancelled') return res.status(400).json({ error: 'This booking is already cancelled.' });
@@ -8388,7 +8597,7 @@ ${emailPara(`Changed your mind? You can re-book anytime at <a href="https://torq
 
 // POST /api/customer/reschedule — change a booking's drop-off date/time (availability is enforced
 // client-side using the same engine as the initial booking). Notifies the workshop.
-app.post('/api/customer/reschedule', async (req, res) => {
+app.post('/api/customer/reschedule', requireCustomer, async (req, res) => {
   try {
     const { bookingId, date } = req.body;
     if (!bookingId || !date) return res.status(400).json({ error: 'bookingId and date are required' });
@@ -8398,6 +8607,7 @@ app.post('/api/customer/reschedule', async (req, res) => {
     }
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    if (!(await isCustomersBooking(supabase, customerOf(req), bookingId))) return res.status(404).json({ error: 'Booking not found' });
     const { error } = await supabase.from('bookings').update({ date }).eq('id', bookingId);
     if (error) return res.status(500).json({ error: error.message });
 
@@ -8592,120 +8802,24 @@ Use empty string "" only for fields genuinely not present in the document.`;
   }
 });
 
-// POST /api/otp/send — checks plate, sends OTP only if there's a registered owner
-app.post('/api/otp/send', async (req, res) => {
-  try {
-    const { rego } = req.body;
-    if (!rego) return res.status(400).json({ error: 'rego is required' });
-    const formattedRego = (rego as string).toUpperCase().trim();
-
-    const supabase = getSupabaseAdmin();
-    let vehicleExists = false;
-    let ownerEmail: string | null = null;
-
-    if (supabase) {
-      const { data: vehicle } = await supabase
-        .from('vehicles')
-        .select('rego, owner_id')
-        .eq('rego', formattedRego)
-        .single();
-
-      if (vehicle) {
-        vehicleExists = true;
-        if (vehicle.owner_id) {
-          const { data: profile } = await supabase
-            .from('profiles')
-            .select('email')
-            .eq('id', vehicle.owner_id)
-            .single();
-          ownerEmail = profile?.email ?? null;
-        }
-      }
-    }
-
-    if (!vehicleExists) {
-      return res.status(404).json({ error: 'Plate not found in our registry' });
-    }
-
-    // Vehicle exists but no registered owner — skip OTP, load directly
-    if (!ownerEmail) {
-      return res.json({ requiresOtp: false });
-    }
-
-    // Throttle: refuse a new code if one was just issued (< 45s ago) for this plate.
-    const prior = otpStore.get(formattedRego);
-    if (prior && prior.expiresAt - Date.now() > (10 * 60 * 1000 - 45 * 1000)) {
-      return res.status(429).json({ error: 'A code was just sent. Please wait a moment before requesting another.' });
-    }
-    // Generate 6-digit OTP and store for 10 minutes
-    const code = crypto.randomInt(100000, 999999).toString();
-    otpStore.set(formattedRego, { code, expiresAt: Date.now() + 10 * 60 * 1000 });
-
-    // Send email
-    const transporter = getMailTransporter();
-    if (transporter) {
-      await transporter.sendMail({
-        from: MAIL_FROM(),
-        to: ownerEmail,
-        subject: `${code} is your Torqued verification code`,
-        html: generateOtpEmailHtml(formattedRego, code),
-      });
-    } else {
-      // SMTP not configured — never log the OTP code (log exposure risk).
-      console.warn('[OTP] SMTP not configured — code not sent.');
-    }
-
-    res.json({ requiresOtp: true, maskedEmail: maskEmail(ownerEmail!) });
-  } catch (err) {
-    console.error('[OTP send]', err);
-    res.status(500).json({ error: 'Failed to send OTP' });
-  }
-});
-
 // GET /api/vehicles/:rego — returns vehicle + specs (called after OTP or when no owner)
-// GET /api/customer/resolve-owner?rego=xxx — re-derive ownerId + vehicle list from a plate.
-// Used when the iOS session has a stale/missing ownerId so it can self-heal without a full re-login.
-app.get('/api/customer/resolve-owner', async (req, res) => {
+// GET /api/customer/resolve-owner — the signed-in customer's id and cars. The iOS app calls this
+// to repair a saved session. It used to answer for any plate, to anyone; `rego` is now ignored.
+app.get('/api/customer/resolve-owner', requireCustomer, async (req, res) => {
   try {
-    const rego = String(req.query.rego || '').toUpperCase().trim();
-    if (!rego) return res.status(400).json({ error: 'rego required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    const { data: vehicle } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).single();
-    const ownerId = vehicle?.owner_id ?? null;
-    let vehicles: any[] = [];
-    if (ownerId) {
-      const { data: rows } = await supabase.from('vehicles')
-        .select('rego, make, model, year, variant, mileage, thumbnail').eq('owner_id', ownerId);
-      vehicles = rows ?? [];
-    }
-    res.json({ ownerId, vehicles });
+    const { ownerId } = customerOf(req);
+    res.json({ ownerId, vehicles: await garageOf(getSupabaseAdmin(), ownerId) });
   } catch (err) {
     console.error('[customer/resolve-owner]', err);
     res.status(500).json({ error: 'Could not resolve owner' });
   }
 });
 
-// GET /api/customer/vehicles?ownerId=xxx — return the live vehicle list for an owner
-app.get('/api/customer/vehicles', async (req, res) => {
+// GET /api/customer/vehicles — the signed-in customer's live vehicle list. The browser replaces its
+// saved garage with this, so a database error must never look like "this customer has no cars".
+app.get('/api/customer/vehicles', requireCustomer, async (req, res) => {
   try {
-    const ownerId = String(req.query.ownerId || '').trim();
-    if (!ownerId) return res.status(400).json({ error: 'ownerId required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    // The browser replaces its saved garage with this list, so a database error or an
-    // unknown account must never look like "this customer has no cars".
-    const { data, error } = await supabase
-      .from('vehicles')
-      .select('rego, make, model, year, variant, mileage, thumbnail')
-      .eq('owner_id', ownerId);
-    if (error) throw new Error(error.message);
-    if (!data?.length) {
-      const { data: account, error: accErr } = await supabase.from('profiles').select('id').eq('id', ownerId).maybeSingle();
-      if (accErr) throw new Error(accErr.message);
-      if (!account) return res.status(404).json({ error: 'Account not found' });
-    }
-    res.json({ vehicles: data ?? [] });
+    res.json({ vehicles: await garageOf(getSupabaseAdmin(), customerOf(req).ownerId) });
   } catch (err) {
     console.error('[customer/vehicles]', err);
     res.status(500).json({ error: 'Could not fetch vehicles' });
@@ -8736,77 +8850,37 @@ app.get('/api/vehicles/:rego', async (req, res) => {
     if (histMileages.length > 0) mileage = Math.max(...histMileages);
   }
 
-  res.json({ ...data, mileage, history: history ?? [] });
+  // This lookup is open to anyone with a plate: never say whose car it is, or hand out the
+  // token from a pending transfer.
+  const { owner_id: _o, pending_transfer_email: _e, pending_transfer_token: _t, pending_transfer_expires_at: _x, ...vehicle } = data as any;
+  res.json({ ...vehicle, mileage, history: (history ?? []).map(({ owner_id: _h, ...h }: any) => h) });
 });
 
-// POST /api/otp/verify — validates code against customer_otps table, returns owner data
+// POST /api/otp/verify — plate + emailed code → the owner's account, garage and session
 app.post('/api/otp/verify', async (req, res) => {
-  const { rego, code } = req.body;
-  if (!rego || !code) return res.status(400).json({ success: false, error: 'rego and code are required' });
-
-  const formattedRego = (rego as string).toUpperCase().trim();
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return res.status(500).json({ success: false, error: 'Database not configured' });
-
-  if (otpLockedOut(formattedRego)) {
-    return res.status(429).json({ success: false, error: 'Too many incorrect attempts. Please wait 15 minutes and try again.' });
+  try {
+    const rego = String(req.body?.rego || '').toUpperCase().trim();
+    const code = String(req.body?.code || '').trim();
+    if (!rego || !code) return res.status(400).json({ success: false, error: 'rego and code are required' });
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(500).json({ success: false, error: 'Database not configured' });
+    const r = await signInWithPlateCode(supabase, rego, code);
+    if (r.ok === false) return res.status(r.status === 429 ? 429 : 200).json({ success: false, error: r.error });
+    res.json({ success: true, ...r.account });
+  } catch (err) {
+    console.error('[otp/verify]', err);
+    res.status(500).json({ success: false, error: 'Verification failed. Please try again.' });
   }
-
-  const bypass = isOtpBypass(String(code).trim(), formattedRego);
-  let row: { rego: string; email: string | null; expires_at: string; attempts: number | null } | null = null;
-  if (bypass) {
-    row = { rego: formattedRego, email: null, expires_at: new Date(Date.now() + 60000).toISOString(), attempts: 0 };
-  } else {
-    const codeHash = hashOtp(String(code).trim());
-    const { data } = await supabase
-      .from('customer_otps')
-      .select('rego, email, expires_at, attempts')
-      .eq('rego', formattedRego)
-      .eq('code_hash', codeHash)
-      .maybeSingle();
-    row = data;
-  }
-
-  if (!row) { otpRecordFailure(formattedRego); return res.json({ success: false, error: 'Incorrect code. Please try again.' }); }
-  if (new Date(row.expires_at) < new Date()) {
-    await supabase.from('customer_otps').delete().eq('rego', formattedRego);
-    return res.json({ success: false, error: 'Code has expired. Please request a new one.' });
-  }
-
-  // Clear after use — one-time code
-  if (!bypass) await supabase.from('customer_otps').delete().eq('rego', formattedRego);
-
-  // Return the verified owner's email, id, and ALL their vehicles (the garage)
-  let email: string | null = row.email ?? null;
-  let ownerId: string | null = null;
-  let vehicles: any[] = [];
-
-  const { data: vehicle } = await supabase.from('vehicles').select('owner_id').eq('rego', formattedRego).single();
-  if (vehicle?.owner_id) {
-    ownerId = vehicle.owner_id;
-    if (!email) {
-      const { data: profile } = await supabase.from('profiles').select('email').eq('id', ownerId).single();
-      email = profile?.email ?? null;
-    }
-    const { data: rows } = await supabase
-      .from('vehicles')
-      .select('rego, make, model, year, variant, mileage, thumbnail')
-      .eq('owner_id', ownerId);
-    vehicles = rows ?? [];
-  }
-
-  res.json({ success: true, email, ownerId, vehicles, pkGrant: customerPasskeyGrant(email) });
 });
 
 // POST /api/customer/add-vehicle — claim/add a plate to an existing customer's garage
-app.post('/api/customer/add-vehicle', async (req, res) => {
+app.post('/api/customer/add-vehicle', requireCustomer, async (req, res) => {
   try {
-    const { ownerId, rego, make, model, year, variant, mileage } = req.body;
-    if (!ownerId || !rego) return res.status(400).json({ error: 'ownerId and rego are required' });
-    const formattedRego = (rego as string).toUpperCase().trim();
-
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const { rego, make, model, year, variant, mileage } = req.body;
+    const { ownerId } = customerOf(req);
+    const formattedRego = String(rego || '').toUpperCase().trim();
+    if (!/^[A-Z0-9][A-Z0-9 -]{0,9}$/.test(formattedRego)) return res.status(400).json({ error: 'Enter a valid plate.' });
+    const supabase = getSupabaseAdmin()!;
 
     const { data: existing, error: findErr } = await supabase
       .from('vehicles').select('rego, owner_id').eq('rego', formattedRego).maybeSingle();
@@ -8817,7 +8891,12 @@ app.post('/api/customer/add-vehicle', async (req, res) => {
       if (existing.owner_id && existing.owner_id !== ownerId) {
         return res.status(409).json({ error: 'This plate is already registered to another account.' });
       }
-      ({ error: saveErr } = await supabase.from('vehicles').update({ owner_id: ownerId }).eq('rego', formattedRego));
+      if (!existing.owner_id) {
+        // `is null`: if two people claim it at once, the first one keeps it.
+        const { data: claimed, error } = await supabase.from('vehicles').update({ owner_id: ownerId }).eq('rego', formattedRego).is('owner_id', null).select('rego');
+        if (!error && !claimed?.length) return res.status(409).json({ error: 'This plate is already registered to another account.' });
+        saveErr = error;
+      }
     } else {
       // Not in registry yet — create a minimal record owned by this customer
       ({ error: saveErr } = await supabase.from('vehicles').insert({
@@ -8845,41 +8924,23 @@ app.post('/api/customer/add-vehicle', async (req, res) => {
 });
 
 // POST /api/customer/remove-vehicle — detach a plate from a customer's account.
-// Preserves all vehicle_history rows; just clears owner_id so a new owner can claim the plate.
-app.post('/api/customer/remove-vehicle', async (req, res) => {
+// Preserves all vehicle_history rows (the service history belongs to the car); just clears
+// owner_id so a new owner can claim the plate.
+app.post('/api/customer/remove-vehicle', requireCustomer, async (req, res) => {
   try {
-    const { ownerId, rego } = req.body;
-    if (!ownerId || !rego) return res.status(400).json({ error: 'ownerId and rego are required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    const formattedRego = (rego as string).toUpperCase().trim();
-    const { data: vehicle } = await supabase.from('vehicles').select('owner_id').eq('rego', formattedRego).single();
+    const formattedRego = String(req.body?.rego || '').toUpperCase().trim();
+    if (!formattedRego) return res.status(400).json({ error: 'rego is required' });
+    const supabase = getSupabaseAdmin()!;
+    const { data: vehicle, error: findErr } = await supabase.from('vehicles').select('owner_id').eq('rego', formattedRego).maybeSingle();
+    if (findErr) throw new Error(findErr.message);
     if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
+    if (!(await isCustomersOwnerId(supabase, customerOf(req), vehicle.owner_id))) return res.status(403).json({ error: 'Not authorised to remove this vehicle' });
 
-    // Primary check: direct owner_id match
-    let authorised = vehicle.owner_id === ownerId;
-
-    // Fallback: both IDs map to profiles with the same email (handles passkey vs email auth creating different profile IDs)
-    if (!authorised && vehicle.owner_id) {
-      const [{ data: rp }, { data: vp }] = await Promise.all([
-        supabase.from('profiles').select('email').eq('id', ownerId).single(),
-        supabase.from('profiles').select('email').eq('id', vehicle.owner_id).single(),
-      ]);
-      if (rp?.email && vp?.email && rp.email.toLowerCase() === vp.email.toLowerCase()) {
-        authorised = true;
-      }
-      console.log('[remove-vehicle] fallback ownership check →', authorised ? 'authorised' : 'denied');
-    }
-
-    if (!authorised) {
-      console.log('[remove-vehicle] 403', { requestOwnerId: ownerId, vehicleOwnerId: vehicle.owner_id, rego: formattedRego });
-      return res.status(403).json({ error: 'Not authorised to remove this vehicle' });
-    }
-
-    await Promise.all([
-      supabase.from('vehicles').update({ owner_id: null }).eq('rego', formattedRego),
-      supabase.from('vehicle_history').delete().eq('rego', formattedRego),
-    ]);
+    const { error } = await supabase.from('vehicles').update({ owner_id: null }).eq('rego', formattedRego).eq('owner_id', vehicle.owner_id);
+    if (error) throw new Error(error.message);
+    // An invite they'd sent for this car must not take it from whoever owns it next.
+    const { error: inviteErr } = await supabase.from('vehicles').update({ pending_transfer_email: null, pending_transfer_token: null, pending_transfer_expires_at: null }).eq('rego', formattedRego);
+    if (inviteErr) console.warn('[customer/remove-vehicle] invite not cleared:', inviteErr.message);
     res.json({ success: true });
   } catch (err) {
     console.error('[customer/remove-vehicle]', err);
@@ -8889,27 +8950,20 @@ app.post('/api/customer/remove-vehicle', async (req, res) => {
 
 // POST /api/customer/transfer-vehicle — transfer a vehicle to another Torqued user by email.
 // Keeps all service history (vehicle_history rows stay attached to the rego).
-app.post('/api/customer/transfer-vehicle', async (req, res) => {
+app.post('/api/customer/transfer-vehicle', requireCustomer, async (req, res) => {
   try {
-    const { ownerId, rego, recipientEmail } = req.body;
-    if (!ownerId || !rego || !recipientEmail?.trim()) return res.status(400).json({ error: 'ownerId, rego and recipientEmail are required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    const formattedRego = (rego as string).toUpperCase().trim();
-    const normalEmail = (recipientEmail as string).toLowerCase().trim();
+    const { rego, recipientEmail } = req.body;
+    const { ownerId } = customerOf(req);
+    const normalEmail = String(recipientEmail || '').toLowerCase().trim();
+    if (!rego || !normalEmail) return res.status(400).json({ error: 'rego and recipientEmail are required' });
+    const supabase = getSupabaseAdmin()!;
+    const formattedRego = String(rego).toUpperCase().trim();
 
     // 1. Verify current ownership
-    const { data: veh } = await supabase.from('vehicles').select('owner_id').eq('rego', formattedRego).single();
+    const { data: veh, error: vehErr } = await supabase.from('vehicles').select('owner_id').eq('rego', formattedRego).maybeSingle();
+    if (vehErr) throw new Error(vehErr.message);
     if (!veh) return res.status(404).json({ error: 'Vehicle not found' });
-    let authorised = veh.owner_id === ownerId;
-    if (!authorised && veh.owner_id) {
-      const [{ data: rp }, { data: vp }] = await Promise.all([
-        supabase.from('profiles').select('email').eq('id', ownerId).single(),
-        supabase.from('profiles').select('email').eq('id', veh.owner_id).single(),
-      ]);
-      if (rp?.email && vp?.email && rp.email.toLowerCase() === vp.email.toLowerCase()) authorised = true;
-    }
-    if (!authorised) return res.status(403).json({ error: 'You do not own this vehicle' });
+    if (!(await isCustomersOwnerId(supabase, customerOf(req), veh.owner_id))) return res.status(403).json({ error: 'You do not own this vehicle' });
 
     // 2. Look up sender details for emails
     const { data: senderProfile } = await supabase.from('profiles').select('name, email').eq('id', ownerId).maybeSingle();
@@ -8918,17 +8972,18 @@ app.post('/api/customer/transfer-vehicle', async (req, res) => {
     const vehicleLabel = vehicleData ? `${vehicleData.year} ${vehicleData.make} ${vehicleData.model}` : formattedRego;
 
     // 3. Look up recipient by email
-    const { data: recipientProfile } = await supabase.from('profiles').select('id, name, email').ilike('email', normalEmail).maybeSingle();
+    const { data: recipientProfile } = await supabase.from('profiles').select('id, name, email').ilike('email', likeExact(normalEmail)).maybeSingle();
 
     if (!recipientProfile) {
       // Recipient doesn't have an account — set a pending invite token on the vehicle
-      const token = require('crypto').randomBytes(24).toString('hex');
+      const token = crypto.randomBytes(24).toString('hex');
       const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(); // 7 days
-      await supabase.from('vehicles').update({
+      const { error: inviteErr } = await supabase.from('vehicles').update({
         pending_transfer_email: normalEmail,
         pending_transfer_token: token,
         pending_transfer_expires_at: expiresAt,
       }).eq('rego', formattedRego);
+      if (inviteErr) throw new Error(inviteErr.message);
 
       const claimUrl = `https://torqued.site/customer?claim=${token}`;
       const transporter = getMailTransporter();
@@ -9017,34 +9072,68 @@ app.get('/api/customer/transfer-invite', async (req, res) => {
   }
 });
 
-// POST /api/customer/claim-transfer — called after OTP verify to execute a pending vehicle transfer.
-app.post('/api/customer/claim-transfer', async (req, res) => {
+const claimCodeKey = (rego: string) => `CLAIM:${rego}`;
+async function pendingTransfer(supabase: any, token: unknown) {
+  const { data: veh, error } = token ? await supabase.from('vehicles')
+    .select('rego, pending_transfer_email, pending_transfer_expires_at').eq('pending_transfer_token', String(token)).maybeSingle() : { data: null, error: null };
+  if (error) throw new Error(error.message);
+  if (!veh?.pending_transfer_email) return { ok: false as const, status: 404, error: 'Invite not found or already claimed' };
+  if (veh.pending_transfer_expires_at && new Date(veh.pending_transfer_expires_at) < new Date()) return { ok: false as const, status: 410, error: 'This invite has expired. Ask the sender to resend it.' };
+  return { ok: true as const, rego: String(veh.rego), email: String(veh.pending_transfer_email) };
+}
+
+// POST /api/customer/transfer-code { token } — email the invited person a code to claim the car.
+app.post('/api/customer/transfer-code', async (req, res) => {
   try {
-    const { token, ownerId } = req.body;
-    if (!token || !ownerId) return res.status(400).json({ error: 'token and ownerId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
-    const { data: veh } = await supabase
-      .from('vehicles')
-      .select('rego, make, model, year, pending_transfer_email, pending_transfer_expires_at, pending_transfer_token')
-      .eq('pending_transfer_token', token as string)
-      .maybeSingle();
-    if (!veh) return res.status(404).json({ error: 'Invite not found or already claimed' });
-    if (veh.pending_transfer_expires_at && new Date(veh.pending_transfer_expires_at) < new Date()) {
-      return res.status(410).json({ error: 'This invite has expired. Ask the sender to resend it.' });
+    const t = await pendingTransfer(supabase, req.body?.token);
+    if (t.ok === false) return res.status(t.status).json({ error: t.error });
+    const sent = await sendAccountCode(supabase, claimCodeKey(t.rego), t.email, {
+      badge: 'VEHICLE INVITE', text: `Enter this code to claim <strong>${t.rego}</strong> on Torqued:`,
+      ignore: 'Not expecting a vehicle? You can safely ignore this email.',
+    });
+    if (sent.ok === false) return res.status(sent.status).json({ error: sent.error });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[customer/transfer-code]', err);
+    res.status(500).json({ error: 'Could not send the code. Please try again.' });
+  }
+});
+
+// POST /api/customer/claim-transfer { token, code } — the code went to the invited address, so it
+// proves who is claiming. Signs them in, creating their account if it's their first car.
+app.post('/api/customer/claim-transfer', async (req, res) => {
+  try {
+    const { token, code } = req.body || {};
+    if (!token || !code) return res.status(400).json({ error: 'token and code required' });
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const t = await pendingTransfer(supabase, token);
+    if (t.ok === false) return res.status(t.status).json({ error: t.error });
+    const check = await checkCustomerCode(supabase, claimCodeKey(t.rego), String(code).trim());
+    if (check.ok === false) return res.status(check.status).json({ error: check.error });
+    if (!sameEmail(check.email, t.email)) return res.status(400).json({ error: 'That code is no longer valid. Please request a new one.' });
+
+    const { data: found, error: findErr } = await supabase.from('profiles').select('id, email, name, phone').ilike('email', likeExact(t.email)).limit(1);
+    if (findErr) throw new Error(findErr.message);
+    let profile = found?.[0];
+    if (!profile) {
+      const { data: created, error: createErr } = await supabase.auth.admin.createUser({ email: t.email, email_confirm: true, user_metadata: { role: 'customer' } });
+      if (createErr) throw new Error(createErr.message);
+      const { data: saved, error: saveErr } = await supabase.from('profiles').upsert({ id: created.user.id, email: t.email, role: 'customer' }, { onConflict: 'id' }).select('id, email, name, phone').single();
+      if (saveErr) throw new Error(saveErr.message);
+      profile = saved;
     }
-    const { error } = await supabase.from('vehicles').update({
-      owner_id: ownerId,
+    const { data: moved, error } = await supabase.from('vehicles').update({
+      owner_id: profile.id,
       pending_transfer_email: null,
       pending_transfer_token: null,
       pending_transfer_expires_at: null,
-    }).eq('rego', veh.rego);
-    if (error) return res.status(500).json({ error: error.message });
-
-    // Return the new owner's full vehicle list for session bootstrap
-    const { data: allVehicles } = await supabase.from('vehicles').select('rego, make, model, year, variant, mileage, thumbnail').eq('owner_id', ownerId);
-    const vehicles = (allVehicles || []).map((v: any) => ({ id: v.rego, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant ?? undefined, mileage: v.mileage ?? 0, thumbnail: v.thumbnail ?? undefined }));
-    res.json({ success: true, rego: veh.rego, vehicles });
+    }).eq('rego', t.rego).eq('pending_transfer_token', String(token)).select('rego');
+    if (error) throw new Error(error.message);
+    if (!moved?.length) return res.status(404).json({ error: 'Invite not found or already claimed' });
+    res.json({ success: true, rego: t.rego, ...(await customerSignIn(supabase, profile)) });
   } catch (err) {
     console.error('[customer/claim-transfer]', err);
     res.status(500).json({ error: 'Could not claim vehicle' });
@@ -10196,13 +10285,11 @@ async function ownedHistoryLinks(supabase: any, ownerId: string) {
   return { links: links ?? [], byRego };
 }
 
-// GET /api/customer/history-requests?ownerId= — pending + currently-granted workshop requests
-app.get('/api/customer/history-requests', async (req, res) => {
+// GET /api/customer/history-requests — pending + currently-granted workshop requests
+app.get('/api/customer/history-requests', requireCustomer, async (req, res) => {
   try {
-    const ownerId = String(req.query.ownerId || '');
-    const supabase = getSupabaseAdmin();
-    if (!ownerId || !supabase) return res.json({ requests: [] });
-    const { links, byRego } = await ownedHistoryLinks(supabase, ownerId);
+    const supabase = getSupabaseAdmin()!;
+    const { links, byRego } = await ownedHistoryLinks(supabase, customerOf(req).ownerId);
     const mechIds = [...new Set(links.map((l: any) => l.mechanic_id).filter(Boolean))];
     const names: Record<string, string> = {};
     if (mechIds.length) {
@@ -10226,14 +10313,13 @@ app.get('/api/customer/history-requests', async (req, res) => {
   }
 });
 
-// POST /api/customer/history-requests/respond { ownerId, id, action: approve | decline | revoke }
-app.post('/api/customer/history-requests/respond', async (req, res) => {
+// POST /api/customer/history-requests/respond { id, action: approve | decline | revoke }
+app.post('/api/customer/history-requests/respond', requireCustomer, async (req, res) => {
   try {
-    const { ownerId, id, action } = req.body || {};
-    if (!ownerId || !id || !['approve', 'decline', 'revoke'].includes(action)) return res.status(400).json({ error: 'ownerId, id and a valid action are required' });
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'DB not configured' });
-    const { links } = await ownedHistoryLinks(supabase, String(ownerId));
+    const { id, action } = req.body || {};
+    if (!id || !['approve', 'decline', 'revoke'].includes(action)) return res.status(400).json({ error: 'id and a valid action are required' });
+    const supabase = getSupabaseAdmin()!;
+    const { links } = await ownedHistoryLinks(supabase, customerOf(req).ownerId);
     const link = links.find((l: any) => historyLinkRef(l.token) === id);
     if (!link) return res.status(404).json({ error: 'That request is no longer available.' });
     if (action === 'approve') await supabase.from('history_access_links').update({ granted: true }).eq('token', link.token);
@@ -11205,25 +11291,15 @@ app.get('/api/admin/customer-ai-status', async (req, res) => {
   }
 });
 
-// GET /api/customer/mechanic-access?ownerId=&regos= — mechanics derived from actual bookings
-app.get('/api/customer/mechanic-access', async (req, res) => {
+// GET /api/customer/mechanic-access — workshops with access, derived from the customer's actual bookings
+app.get('/api/customer/mechanic-access', requireCustomer, async (req, res) => {
   try {
-    const ownerId = req.query.ownerId as string;
-    const regos = (req.query.regos as string || '').split(',').map(r => r.trim().toUpperCase()).filter(Boolean);
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.json({ mechanics: [] });
-
-    // Pull all bookings for this customer (by ownerId or regos)
-    let q = supabase.from('bookings')
-      .select('id, mechanic_id, vehicle_rego, service_ids, created_at, date, description')
-      .not('status', 'in', '(cancelled,declined)')
-      .order('created_at', { ascending: false });
-    if (ownerId) q = q.eq('owner_id', ownerId);
-    else if (regos.length) q = q.in('vehicle_rego', regos);
-    else return res.json({ mechanics: [] });
-
-    const { data: bookings } = await q;
-    if (!bookings?.length) return res.json({ mechanics: [] });
+    const supabase = getSupabaseAdmin()!;
+    const session = customerOf(req);
+    const regos = (await garageOf(supabase, session.ownerId)).map(v => v.rego);
+    const bookings = (await customerBookings(supabase, session, 'id, mechanic_id, customer_id, email, status, vehicle_rego, service_ids, created_at'))
+      .filter(b => !['cancelled', 'declined'].includes(b.status));
+    if (!bookings.length) return res.json({ mechanics: [] });
 
     // Group by mechanic_id
     const byMechanic: Record<string, any[]> = {};
@@ -11237,9 +11313,7 @@ app.get('/api/customer/mechanic-access', async (req, res) => {
     if (!mechanicIds.length) return res.json({ mechanics: [] });
 
     // Active revocations for this customer (by ownerId and/or per-rego refs).
-    const refs: string[] = [];
-    if (ownerId) refs.push(String(ownerId));
-    for (const r of regos) refs.push(`rego:${r}`);
+    const refs: string[] = [session.ownerId, ...regos.map(r => `rego:${r}`)];
     let revokedAtByMechanic: Record<string, string> = {};
     if (refs.length) {
       const { data: revs } = await supabase.from('mechanic_access_revocations')
@@ -11254,7 +11328,7 @@ app.get('/api/customer/mechanic-access', async (req, res) => {
       }
     }
 
-    const { data: profiles } = await supabase.from('mechanic_profiles')
+    const { data: profiles } = await supabase.from('profiles')
       .select('id, name, address, phone')
       .in('id', mechanicIds);
 
@@ -11285,27 +11359,20 @@ app.get('/api/customer/mechanic-access', async (req, res) => {
     res.json({ mechanics: result });
   } catch (err) {
     console.error('[mechanic-access]', err);
-    res.json({ mechanics: [] });
+    res.status(500).json({ error: 'Could not load workshop access' });
   }
 });
 
 // POST /api/customer/mechanic-access/revoke — revoke a mechanic's access to this customer's data.
-// Identified by ownerId (logged-in) and/or regos (plate-verified). Access is re-granted automatically
+// Covers the account and every car in the garage. Access is re-granted automatically
 // if the customer books / requests another quote with that mechanic after the revocation.
-app.post('/api/customer/mechanic-access/revoke', async (req, res) => {
+app.post('/api/customer/mechanic-access/revoke', requireCustomer, async (req, res) => {
   try {
-    const { mechanicId, ownerId, regos } = req.body as { mechanicId?: string; ownerId?: string; regos?: string | string[] };
+    const { mechanicId } = req.body as { mechanicId?: string };
     if (!mechanicId) return res.status(400).json({ error: 'mechanicId required' });
-
-    const supabase = getSupabaseAdmin();
-    if (!supabase) return res.status(500).json({ error: 'DB not configured' });
-
-    // Build the customer reference key(s): owner_id for logged-in users, else one per rego.
-    const refs: string[] = [];
-    if (ownerId) refs.push(String(ownerId));
-    const regoList = Array.isArray(regos) ? regos : String(regos || '').split(',');
-    for (const r of regoList.map(x => x.trim().toUpperCase()).filter(Boolean)) refs.push(`rego:${r}`);
-    if (!refs.length) return res.status(400).json({ error: 'ownerId or regos required' });
+    const supabase = getSupabaseAdmin()!;
+    const { ownerId } = customerOf(req);
+    const refs = [ownerId, ...(await garageOf(supabase, ownerId)).map(v => `rego:${v.rego}`)];
 
     const now = new Date().toISOString();
     const rows = refs.map(customer_ref => ({ customer_ref, mechanic_id: mechanicId, revoked_at: now }));

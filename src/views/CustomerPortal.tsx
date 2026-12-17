@@ -13,6 +13,7 @@ import { useTheme } from '../context/ThemeContext';
 
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../lib/supabase';
+import { customerFetch, CUSTOMER_SESSION_KEY, CUSTOMER_AUTH_EXPIRED_EVENT } from '../lib/customerFetch';
 import { ConcernAdvisor, concernForWorkshop, parseFaultCodes } from '../components/ConcernAdvisor';
 import { cityFromCoords, cityFromText } from '../lib/nzCities';
 import { authPasskey, registerPasskey, passkeysSupported, hasPasskey, listPasskeys, deletePasskey, describePasskey } from '../lib/passkey';
@@ -155,7 +156,7 @@ interface ProfileViewProps {
   clearCustomerSession: () => void; logout: () => void;
   setView: (v: string) => void;
   onVehicleTransferred?: (rego: string) => void;
-  onEmailChanged?: (email: string, pkGrant: string | null) => void;
+  onEmailChanged?: (email: string, pkGrant: string | null, token: string | null) => void;
 }
 
 // ── EVQuoteRequest ────────────────────────────────────────────────────────────
@@ -375,37 +376,58 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
     } catch { setPasskeyCardState('error'); }
   };
 
+  // A new email only takes effect once the code we send to it is entered.
+  const [emailPending, setEmailPending] = React.useState<string | null>(null);
+  const [emailCode, setEmailCode] = React.useState('');
+  const [emailBusy, setEmailBusy] = React.useState(false);
+  const [emailMsg, setEmailMsg] = React.useState<{ ok: boolean; text: string } | null>(null);
+  const postEmailChange = async (path: string, body: object): Promise<any | null> => {
+    setEmailBusy(true); setEmailMsg(null);
+    try {
+      const r = await customerFetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.success) return d;
+      setEmailMsg({ ok: false, text: d.error || 'Something went wrong. Please try again.' });
+    } catch { setEmailMsg({ ok: false, text: 'Could not connect. Please try again.' }); }
+    finally { setEmailBusy(false); }
+    return null;
+  };
+  const sendEmailCode = async (email: string) => {
+    if (!await postEmailChange('/api/customer/email-change', { email })) return;
+    setEmailPending(email); setEmailCode('');
+  };
+  const confirmEmailCode = async () => {
+    const d = await postEmailChange('/api/customer/email-change/confirm', { code: emailCode });
+    if (!d) return;
+    setEmailPending(null); setEmailCode('');
+    setEmailMsg({ ok: true, text: 'Your email has been changed.' });
+    onEmailChanged?.(d.email, d.pkGrant || null, d.customerToken || null);
+  };
+
   const saveProfile = async () => {
     setSaving(true);
     setUserName(editName);
     setLocation(editLocation);
     let ok = false;
-    let problem = '';
     try {
-      // Always prefer the admin-keyed server endpoint when we have an ownerId — it bypasses RLS
-      // and is reliable regardless of Supabase auth session state.
-      if (customerOwnerId || customerEmail) {
-        const r = await fetch('/api/customer/save-profile', {
-          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-passkey-grant': (() => { try { return JSON.parse(localStorage.getItem('torqued_customer_session') || 'null')?.pkGrant || ''; } catch { return ''; } })() },
-          body: JSON.stringify({ email: customerEmail, ownerId: customerOwnerId, name: editName, email_update: editEmail !== customerEmail ? editEmail : undefined, homeLocation: editLocation }),
+      // Verified customers save through the server; anyone with a Supabase login saves directly.
+      if (customerOwnerId) {
+        const r = await customerFetch('/api/customer/save-profile', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: editName, homeLocation: editLocation }),
         });
-        const d = await r.json().catch(() => ({}));
-        ok = d.ok === true;
-        problem = d.error || '';
-        // Stay signed in under the new email after a refresh.
-        if (ok && d.email) onEmailChanged?.(d.email, d.pkGrant || null);
+        ok = (await r.json().catch(() => ({}))).ok === true;
       } else if (user) {
         await updateProfile({ name: editName, homeLocation: editLocation });
         ok = true;
       }
     } catch { ok = false; }
     setSaving(false);
-    if (ok) {
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
-    } else {
-      alert(/already uses/.test(problem) ? problem : 'Could not save profile — please try again.');
-    }
+    if (!ok) { alert('Could not save profile — please try again.'); return; }
+    setSaved(true);
+    setTimeout(() => setSaved(false), 2000);
+    const email = editEmail.trim();
+    if (customerOwnerId && email && email.toLowerCase() !== (customerEmail || '').trim().toLowerCase()) await sendEmailCode(email);
   };
 
   return (
@@ -430,7 +452,23 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
             <input value={editEmail} onChange={e => setEditEmail(e.target.value)}
               className="w-full bg-background border border-border rounded-xl px-3 py-2.5 text-sm text-foreground outline-none focus:border-torqued-red transition-all"
               placeholder="your@email.com" />
-            <p className="text-[10px] text-muted">Changing your email will require re-verification on next login.</p>
+            {emailPending ? (
+              <div className="p-4 bg-background border border-border rounded-xl space-y-3">
+                <p className="text-xs text-muted leading-relaxed">We sent a 6-digit code to <strong className="text-foreground">{emailPending}</strong>. Enter it to start using that email. Until then, you still sign in with <strong className="text-foreground">{customerEmail}</strong>.</p>
+                <input value={emailCode} onChange={e => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  type="tel" inputMode="numeric" autoComplete="one-time-code" aria-label="6-digit code" placeholder="000000"
+                  className="w-full text-center text-xl font-black tracking-[0.4em] bg-card border border-border rounded-xl px-3 py-2.5 text-foreground outline-none focus:border-torqued-red transition-all" />
+                <button type="button" onClick={confirmEmailCode} disabled={emailBusy || emailCode.length !== 6}
+                  className="w-full py-2.5 rounded-xl bg-torqued-red text-white text-sm font-black disabled:opacity-40 transition-all">
+                  {emailBusy ? 'One moment…' : 'Confirm new email'}
+                </button>
+                <div className="flex justify-between text-xs font-bold">
+                  <button type="button" disabled={emailBusy} onClick={() => sendEmailCode(emailPending)} className="text-torqued-red disabled:opacity-40">Resend code</button>
+                  <button type="button" disabled={emailBusy} onClick={() => { setEmailPending(null); setEmailMsg(null); setEditEmail(customerEmail || ''); }} className="text-muted hover:text-foreground">Keep my current email</button>
+                </div>
+              </div>
+            ) : <p className="text-[10px] text-muted">If you change this, we'll send a code to the new address to confirm it.</p>}
+            {emailMsg && <p role="status" className={`text-xs font-bold ${emailMsg.ok ? 'text-emerald-500' : 'text-torqued-red'}`}>{emailMsg.text}</p>}
           </div>
           <div className="space-y-1.5">
             <label className="text-[10px] font-black uppercase tracking-widest text-muted">City / Location</label>
@@ -592,10 +630,10 @@ const ProfileView: React.FC<ProfileViewProps> = (props) => {
                 onClick={async () => {
                   setTxLoading(true);
                   try {
-                    const r = await fetch('/api/customer/transfer-vehicle', {
+                    const r = await customerFetch('/api/customer/transfer-vehicle', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ ownerId: customerOwnerId, rego: txRego, recipientEmail: txEmail.trim() }),
+                      body: JSON.stringify({ rego: txRego, recipientEmail: txEmail.trim() }),
                     });
                     const d = await r.json();
                     if (!r.ok) {
@@ -1040,7 +1078,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [garageVehicles, setGarageVehicles] = useState<Vehicle[]>([]);
   const [customerOwnerId, setCustomerOwnerId] = useState<string | null>(null);
   // ── My Garage session gate: verified via passkey or magic link, valid 48h, this browser only ──
-  const SESSION_KEY = 'torqued_customer_session';
+  const SESSION_KEY = CUSTOMER_SESSION_KEY;
   const SESSION_TTL = 48 * 60 * 60 * 1000;
   const [customerVerifiedAt, setCustomerVerifiedAt] = useState<number | null>(null);
   const garageUnlocked = customerVerifiedAt != null && (Date.now() - customerVerifiedAt) < SESSION_TTL;
@@ -1057,22 +1095,52 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   };
   // emptyConfirmed: the account really has no cars (last one removed, or the server said so).
   // Otherwise an empty list never overwrites cars already saved for the same customer.
-  const persistCustomerSession = (s: { ownerId: string | null; email: string; rego: string; vehicles: any[]; pkGrant?: string | null; emptyConfirmed?: boolean }) => {
+  // token: the server's proof that this customer verified. Pass it at sign-in; leave it out to
+  // keep the current one. Without one the garage stays locked, because every garage request needs it.
+  const persistCustomerSession = (s: { ownerId: string | null; email: string; rego: string; vehicles: any[]; token?: string | null; pkGrant?: string | null; emptyConfirmed?: boolean }) => {
     const at = Date.now();
-    setCustomerVerifiedAt(at);
     const { emptyConfirmed, ...next } = s;
     const prev = readCustomerSession();
-    const same = !!prev && (next.ownerId ? prev.ownerId === next.ownerId : !prev.ownerId && (prev.email || '') === (next.email || ''));
+    const same = !!prev && !!next.ownerId && prev.ownerId === next.ownerId;
+    const token = next.token || (same ? prev.token : null) || null;
+    if (!token) return;
+    setCustomerVerifiedAt(at);
+    setVerifyAgain(false);
     const email = next.email || (same ? prev.email : '') || '';
+    let vehicles = !next.vehicles.length && !emptyConfirmed && same ? (prev.vehicles ?? []) : next.vehicles;
+    // Signing in again: keep cars that never made it to the account, so they can still be saved.
+    if (next.token && same) {
+      const waiting = (prev.vehicles ?? []).filter((v: any) => (prev.unsaved ?? []).includes(v.rego) && !vehicles.some((x: any) => x.rego === v.rego));
+      if (waiting.length) vehicles = [...vehicles, ...waiting];
+    }
     writeCustomerSession({
-      ...next, email,
-      vehicles: !next.vehicles.length && !emptyConfirmed && same ? (prev.vehicles ?? []) : next.vehicles,
+      ...next, email, token, vehicles,
       unsaved: same ? (prev.unsaved ?? []) : [],
       // Keep the passkey grant from an earlier verification unless a new one was issued.
       pkGrant: next.pkGrant || (prev?.email && prev.email === email ? prev.pkGrant : null) || null,
       verifiedAt: at,
     });
   };
+  // Ask the customer to verify once more: the server turned the session down, or it was saved
+  // before sessions had a token. Their plate is filled in and their cars stay saved.
+  const [verifyAgain, setVerifyAgain] = useState(false);
+  const askToVerifyAgain = (s: any) => {
+    setCustomerVerifiedAt(null); setCustomerOwnerId(null); setGarageVehicles([]);
+    setVerifyAgain(true);
+    if (s?.email) setCustomerEmail(s.email);
+    const plate = s?.rego || s?.vehicles?.[0]?.rego;
+    if (plate) setRego(prev => prev || plate);
+  };
+  useEffect(() => {
+    const onExpired = () => {
+      const s = readCustomerSession();
+      if (s) writeCustomerSession({ ...s, token: null });
+      askToVerifyAgain(s);
+    };
+    window.addEventListener(CUSTOMER_AUTH_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(CUSTOMER_AUTH_EXPIRED_EVENT, onExpired);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const customerOwnerIdRef = useRef<string | null>(null);
   customerOwnerIdRef.current = customerOwnerId;
   const customerEmailRef = useRef('');
@@ -1083,16 +1151,19 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   useEffect(() => {
     if (!garageUnlocked || !garageVehicles.length) return;
     const s = readCustomerSession();
-    if (s) writeCustomerSession({ ...s, vehicles: garageVehicles });
+    if (!s) return;
+    // Cars still waiting to be saved to the account stay until the sync below has retried them.
+    const waiting = (s.vehicles ?? []).filter((v: any) => (s.unsaved ?? []).includes(v.rego) && !garageVehicles.some(g => g.rego === v.rego));
+    writeCustomerSession({ ...s, vehicles: [...garageVehicles, ...waiting] });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [garageVehicles, garageUnlocked]);
   // Save a car to the account. If that fails (bad connection), remember it and retry on the next load.
   const saveCarToAccount = async (ownerId: string, v: Vehicle): Promise<'saved' | 'taken' | 'failed'> => {
     let result: 'saved' | 'taken' | 'failed' = 'failed';
     try {
-      const r = await fetch('/api/customer/add-vehicle', {
+      const r = await customerFetch('/api/customer/add-vehicle', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ownerId, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant }),
+        body: JSON.stringify({ rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant }),
       });
       result = r.ok ? 'saved' : r.status === 409 ? 'taken' : 'failed';
     } catch { /* offline */ }
@@ -1121,7 +1192,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     } catch (e: any) { setOfferPasskey('error'); setOfferPasskeyMsg(e?.message || 'Could not add a passkey.'); }
   };
   const clearCustomerSession = () => {
-    setCustomerVerifiedAt(null); setCustomerOwnerId(null); setCustomerEmail(''); setGarageVehicles([]);
+    setCustomerVerifiedAt(null); setCustomerOwnerId(null); setCustomerEmail(''); setGarageVehicles([]); setVerifyAgain(false); setUserName(null);
     try { localStorage.removeItem(SESSION_KEY); } catch {}
   };
   // Real mechanics from the DB (so bookings route to a real mechanic account)
@@ -1216,11 +1287,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setChatPhoto(null);
     setChatBusy(true);
     try {
-      const res = await fetch('/api/ai/customer-assistant', {
+      const res = await customerFetch('/api/ai/customer-assistant', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: next.map(m => ({ role: m.role, content: m.text, ...(m.image ? { image: m.image } : {}) })),
-          ownerId: customerOwnerId, rego: vehicle?.rego,
+          rego: vehicle?.rego,
           lat: customerCoords?.lat, lng: customerCoords?.lng,
         }),
       });
@@ -1366,6 +1437,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [claimOtp, setClaimOtp] = useState('');
   const [claimLoading, setClaimLoading] = useState(false);
   const [claimError, setClaimError] = useState<string | null>(null);
+  const [claimCodeError, setClaimCodeError] = useState<string | null>(null);
   const [claimDone, setClaimDone] = useState(false);
 
   // Restore a recent (≤48h) verified session on this browser
@@ -1377,12 +1449,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       // A session with no account and no cars is a leftover from a bad sign-in: start clean.
       const blank = !s.ownerId && !(Array.isArray(s.vehicles) && s.vehicles.length);
       if (!blank && s.verifiedAt && (Date.now() - s.verifiedAt) < SESSION_TTL) {
-        setCustomerVerifiedAt(s.verifiedAt);
-        if (s.ownerId) setCustomerOwnerId(s.ownerId);
-        if (s.email) setCustomerEmail(s.email);
-        if (Array.isArray(s.vehicles) && s.vehicles.length) {
-          setGarageVehicles(s.vehicles.map((r: any) => ({ id: r.rego, rego: r.rego, make: r.make, model: r.model, year: r.year, variant: r.variant ?? undefined, mileage: r.mileage ?? 0, thumbnail: r.thumbnail ?? undefined })));
-        }
+        if (s.token) {
+          setCustomerVerifiedAt(s.verifiedAt);
+          if (s.ownerId) setCustomerOwnerId(s.ownerId);
+          if (s.email) setCustomerEmail(s.email);
+          if (Array.isArray(s.vehicles) && s.vehicles.length) {
+            setGarageVehicles(s.vehicles.map((r: any) => ({ id: r.rego, rego: r.rego, make: r.make, model: r.model, year: r.year, variant: r.variant ?? undefined, mileage: r.mileage ?? 0, thumbnail: r.thumbnail ?? undefined })));
+          }
+        } else askToVerifyAgain(s);
         // A returning, verified customer should land on their garage — not the quote flow —
         // unless they arrived via a special link (standalone quote, payment return, etc.).
         const sp = new URLSearchParams(window.location.search);
@@ -1397,13 +1471,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   // Load ALL of this customer's real bookings (multiple jobs, persistent across refresh)
   const loadCustomerBookings = async () => {
-    const regos = garageVehicles.map(g => g.rego).filter(Boolean);
-    if (!customerOwnerId && regos.length === 0) return;
+    if (!customerOwnerId) return;
     try {
-      const qs = new URLSearchParams();
-      if (customerOwnerId) qs.set('ownerId', customerOwnerId);
-      if (regos.length) qs.set('regos', regos.join(','));
-      const res = await fetch(`/api/customer/bookings?${qs.toString()}`);
+      const res = await customerFetch('/api/customer/bookings');
       const { bookings } = await res.json();
       if (!Array.isArray(bookings)) return;
       const mapped: Job[] = bookings
@@ -1446,7 +1516,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         if (cancelled) return;
       }
       const before = new Set(garageVehiclesRef.current.map(v => v.rego));
-      const r = await fetch(`/api/customer/vehicles?ownerId=${encodeURIComponent(ownerId)}`);
+      const r = await customerFetch('/api/customer/vehicles');
       const d = r.ok ? await r.json() : null;
       if (cancelled || !Array.isArray(d?.vehicles)) return;
       const fresh: Vehicle[] = d.vehicles.map((v: any) => ({ id: v.rego, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant ?? undefined, mileage: v.mileage ?? 0, thumbnail: v.thumbnail ?? undefined }));
@@ -1500,7 +1570,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           setGarageVehicles(d.vehicles.map((r: any) => ({ id: r.rego, rego: r.rego, make: r.make, model: r.model, year: r.year, variant: r.variant ?? undefined, mileage: r.mileage ?? 0, thumbnail: r.thumbnail ?? undefined })));
         }
         setRego(d.rego);
-        persistCustomerSession({ ownerId: d.ownerId ?? null, email: d.email ?? '', rego: d.rego, vehicles: d.vehicles ?? [] });
+        persistCustomerSession({ ownerId: d.ownerId ?? null, email: d.email ?? '', rego: d.rego, vehicles: d.vehicles ?? [], token: d.customerToken ?? null, pkGrant: d.pkGrant ?? null });
         await loadVehicleByRego(d.rego);
 
         // Abandoned-booking recovery link — resume the booking flow itself
@@ -1906,7 +1976,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         setGarageVehicles(r.vehicles.map((v: any) => ({ id: v.rego, rego: v.rego, make: v.make, model: v.model, year: v.year, variant: v.variant ?? undefined, mileage: v.mileage ?? 0, thumbnail: v.thumbnail ?? undefined })));
       }
       setRego((r.rego || plate));
-      persistCustomerSession({ ownerId: r.ownerId ?? null, email: r.email ?? '', rego: r.rego || plate, vehicles: r.vehicles ?? [], pkGrant: r.pkGrant ?? null });
+      persistCustomerSession({ ownerId: r.ownerId ?? null, email: r.email ?? '', rego: r.rego || plate, vehicles: r.vehicles ?? [], token: r.customerToken ?? null, pkGrant: r.pkGrant ?? null });
       setShowOTPModal(false); setOtpCode(''); setOtpVerificationError('');
       setView('dashboard');
       await loadVehicleByRego(r.rego || plate);
@@ -1923,7 +1993,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (step !== 7) return;
     const plate = (rego || vehicle?.rego || '').toUpperCase();
     if (!plate) return;
-    // Booking + payment proves ownership → grant a 48h garage session
+    // Paying for a booking doesn't prove whose car it is, so this only extends a session that's
+    // already verified; anyone else verifies before opening My Garage.
     if (!garageUnlocked) {
       persistCustomerSession({ ownerId: customerOwnerId, email: customerEmail, rego: plate, vehicles: garageVehicles.length ? garageVehicles : vehicle ? [vehicle] : [] });
     }
@@ -1975,7 +2046,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const loadHistoryRequests = React.useCallback(async () => {
     if (!customerOwnerId) { setHistoryRequests([]); return; }
     try {
-      const r = await fetch(`/api/customer/history-requests?ownerId=${encodeURIComponent(customerOwnerId)}`);
+      const r = await customerFetch('/api/customer/history-requests');
       const d = await r.json();
       setHistoryRequests(Array.isArray(d.requests) ? d.requests : []);
     } catch { /* keep the last known list */ }
@@ -1990,9 +2061,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!customerOwnerId) return;
     setHistoryRequestBusy(id);
     try {
-      await fetch('/api/customer/history-requests/respond', {
+      await customerFetch('/api/customer/history-requests/respond', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ownerId: customerOwnerId, id, action }),
+        body: JSON.stringify({ id, action }),
       });
     } catch { /* reload below shows the true state */ }
     await loadHistoryRequests();
@@ -2325,10 +2396,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   // For OTP-verified customers (no Supabase auth session), load profile name/location from server
   useEffect(() => {
     if (userProfile || !customerOwnerId) return;
-    fetch(`/api/customer/profile?ownerId=${encodeURIComponent(customerOwnerId)}`)
+    customerFetch('/api/customer/profile')
       .then(r => r.json())
       .then(d => {
-        if (d.name) setUserName(d.name);
+        if (d.ownerId) setUserName(d.name || null);
         if (d.homeLocation) setLocation(d.homeLocation);
         // The account is the truth for the email too (it may have been changed on another device).
         if (d.email && d.email !== customerEmail) {
@@ -2514,7 +2585,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         return;
       }
       const verifiedEmail = verifyData.email || customerEmail || '';
-      const verifiedOwnerId = verifyData.ownerId || customerOwnerId || null;
+      const verifiedOwnerId = verifyData.ownerId || null;
       let verifiedVehicles = garageVehicles;
       if (verifyData.email) setCustomerEmail(verifyData.email);
       if (verifyData.ownerId) setCustomerOwnerId(verifyData.ownerId);
@@ -2528,7 +2599,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       }
       // Unlock the garage: this sets customerVerifiedAt (→ garageUnlocked) and a 48h
       // session. Without it the gate just re-renders and the user "goes back a step".
-      persistCustomerSession({ ownerId: verifiedOwnerId, email: verifiedEmail, rego: formattedRego, vehicles: verifiedVehicles, pkGrant: verifyData.pkGrant || null });
+      persistCustomerSession({ ownerId: verifiedOwnerId, email: verifiedEmail, rego: formattedRego, vehicles: verifiedVehicles, token: verifyData.customerToken || null, pkGrant: verifyData.pkGrant || null });
       if (passkeysSupported() && verifiedEmail && verifyData.pkGrant && !(await hasPasskey('customer', verifiedEmail))) setOfferPasskey('ask');
     } catch {
       setOtpVerificationError('Verification failed. Please try again.');
@@ -2600,7 +2671,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           }).catch(() => {});
       }
 
-      setUserName(userProfile?.name || null);
+      if (userProfile?.name) setUserName(userProfile.name);
       // Per-vehicle service pricing and oil specs from the DB
       const specs = Array.isArray(data.vehicle_specs) ? data.vehicle_specs[0] : data.vehicle_specs;
       // Start with any legacy vehicle_specs.service_prices, then overlay fleet DB midpoints
@@ -2850,7 +2921,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     try {
       // Persist the chosen drop-off date (default 9am) before sending them to checkout.
       if (repairSelectedDate) {
-        await fetch('/api/customer/reschedule', {
+        await customerFetch('/api/customer/reschedule', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ bookingId: job.id, date: `${repairSelectedDate}T${repairDropTime}` }),
         }).catch(() => {});
@@ -2921,7 +2992,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             : `This is short notice — less than ${c.requiredHours}h of open time before drop-off.\n\nPer ${d?.mechanic?.name || 'the workshop'}'s policy you'll be refunded ${c.refundPct}%${c.paid ? ` ($${c.refundAmount.toFixed(2)})` : ''}.`)
         : 'Cancel this booking?';
       if (!window.confirm(`${policyMsg}\n\nConfirm cancellation?`)) { setJobBusy(null); return; }
-      const res = await fetch('/api/customer/request-cancellation', {
+      const res = await customerFetch('/api/customer/request-cancellation', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bookingId: job.id }),
       });
@@ -2966,7 +3037,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setJobBusy(job.id);
     try {
       const iso = new Date(`${reschedDate}T${reschedTime}:00`).toISOString();
-      const res = await fetch('/api/customer/reschedule', {
+      const res = await customerFetch('/api/customer/reschedule', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ bookingId: job.id, date: iso }),
       });
@@ -3259,10 +3330,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!plate) { setReceiptError('No vehicle selected.'); return; }
     setBatchSaving(true);
     try {
-      const res = await fetch('/api/customer/save-history', {
+      const res = await customerFetch('/api/customer/save-history', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          rego: plate, ownerId: customerOwnerId,
+          rego: plate,
           records: parsedBatch.map(r => ({ date: r.date, service: r.service, provider: r.provider, mileage: r.mileage ? Number(r.mileage) : null, price: r.price, notes: r.notes })),
         }),
       });
@@ -3378,10 +3449,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
         // Plate exists in DB but no owner — standard new customer path
         if (customerOwnerId) {
-          const addRes = await fetch('/api/customer/add-vehicle', {
+          const addRes = await customerFetch('/api/customer/add-vehicle', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ownerId: customerOwnerId, rego: formattedRego }),
+            body: JSON.stringify({ rego: formattedRego }),
           });
           if (!addRes.ok) { setPlateMatchError("We couldn't add this car just now. Please try again."); return; }
           await loadVehicleByRego(formattedRego);
@@ -6067,9 +6138,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setRemovingRego(rego);
     try {
       if (customerOwnerId) {
-        const r = await fetch('/api/customer/remove-vehicle', {
+        const r = await customerFetch('/api/customer/remove-vehicle', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ownerId: customerOwnerId, rego }),
+          body: JSON.stringify({ rego }),
         });
         // 404 = already gone from DB; 403 handled by email fallback on server — either way remove locally
         if (!r.ok && r.status !== 404 && r.status !== 403) {
@@ -6088,13 +6159,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const loadMechanicAccess = async () => {
     setAccessLoading(true);
     try {
-      const qs = new URLSearchParams();
-      if (customerOwnerId) qs.set('ownerId', customerOwnerId);
-      else {
-        const regoList = garageVehicles.map(v => v.rego).filter(Boolean);
-        if (regoList.length) qs.set('regos', regoList.join(','));
-      }
-      const res = await fetch(`/api/customer/mechanic-access?${qs.toString()}`);
+      const res = await customerFetch('/api/customer/mechanic-access');
       if (res.ok) {
         const data = await res.json();
         setMechanicAccess(data.mechanics || []);
@@ -6110,11 +6175,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!confirm('Revoke this mechanic\'s access to your vehicle details and service history?\n\nThey will only regain access if you book or request another quote with them.')) return;
 
     try {
-      const regoList = garageVehicles.map(v => v.rego).filter(Boolean);
-      const res = await fetch('/api/customer/mechanic-access/revoke', {
+      const res = await customerFetch('/api/customer/mechanic-access/revoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mechanicId, ownerId: customerOwnerId || undefined, regos: regoList }),
+        body: JSON.stringify({ mechanicId }),
       });
 
       if (res.ok) {
@@ -6153,10 +6217,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         clearCustomerSession={clearCustomerSession}
         logout={logout}
         setView={setView}
-        onEmailChanged={(email, pkGrant) => {
+        onEmailChanged={(email, pkGrant, token) => {
           setCustomerEmail(email);
           const s = readCustomerSession();
-          if (s) writeCustomerSession({ ...s, email, pkGrant: pkGrant || null });
+          if (s) writeCustomerSession({ ...s, email, pkGrant: pkGrant || null, token: token || s.token });
         }}
         onVehicleTransferred={(r) => {
           setGarageVehicles(prev => prev.filter(v => v.rego !== r));
@@ -6175,7 +6239,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <div className="w-14 h-14 mx-auto rounded-2xl bg-torqued-red/10 border border-torqued-red/20 flex items-center justify-center text-torqued-red"><Lock size={22} /></div>
             <div className="space-y-1.5">
               <h3 className="text-2xl font-black tracking-tight">Verify it's you</h3>
-              <p className="text-sm text-muted">Access to My Garage expires after 48 hours and on new devices.</p>
+              <p className="text-sm text-muted">{verifyAgain
+                ? 'To keep your account safe, please verify once more. Your cars and bookings are still here.'
+                : 'Access to My Garage expires after 48 hours and on new devices.'}</p>
             </div>
             <div className="space-y-3">
               <Input value={rego} onChange={e => setRego(e.target.value.toUpperCase())} placeholder="Number plate (e.g. RAH190)" className="text-center text-lg font-black tracking-widest" />
@@ -6206,12 +6272,12 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-6">
           <div className="space-y-2">
             <h2 className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tighter leading-tight">
-              G'day, {userName || 'Sri'} 👋 <br />
+              G'day{userName ? `, ${userName}` : ''} 👋 <br />
             </h2>
             <div className="flex gap-2" />
           </div>
           <div className="w-12 h-12 bg-torqued-red rounded-full flex items-center justify-center text-white font-bold shadow-lg shadow-torqued-red/20 border border-border">
-            {(userName || 'S').charAt(0).toUpperCase()}
+            {(userName || customerEmail || 'T').charAt(0).toUpperCase()}
           </div>
         </div>
 
@@ -6317,7 +6383,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     className="bg-torqued-red text-white h-14 rounded-2xl shadow-xl shadow-torqued-red/20 uppercase tracking-widest font-black text-[10px]"
                     onClick={async () => {
                       if (user) {
-                        await updateProfile({ name: userName || 'Sri', homeLocation: location });
+                        await updateProfile({ ...(userName ? { name: userName } : {}), homeLocation: location });
                       }
                       setIsManagingGarage(false);
                     }}
@@ -6605,7 +6671,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                       setManualHistory(prev => prev.map((h, i) => i === originalIdx ? updated : h));
                                       setEditingLogIdx(null);
                                       if (history.id) {
-                                        await fetch('/api/customer/update-history', {
+                                        await customerFetch('/api/customer/update-history', {
                                           method: 'POST', headers: { 'Content-Type': 'application/json' },
                                           body: JSON.stringify({ id: history.id, fields: { date: editLogDate, service: editLogService, provider: editLogProvider, mileage: editLogMileage, price: editLogPrice, notes: editLogNotes } }),
                                         }).catch(() => {});
@@ -7003,7 +7069,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         className="border-border text-foreground hover:bg-background flex items-center gap-1.5 h-9 rounded-xl font-bold text-xs"
                         onClick={async () => {
                           const rego = (job as any).vehicleId || '';
-                          const res = await fetch(`/api/customer/ppi-report?rego=${encodeURIComponent(rego)}`);
+                          const res = await customerFetch(`/api/customer/ppi-report?rego=${encodeURIComponent(rego)}`);
                           const d = await res.json();
                           if (!d.ppi) { alert('PPI report not found. The mechanic may not have completed the digital report yet.'); return; }
                           const ppi = d.ppi;
@@ -7336,6 +7402,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     <p className="text-[10px] font-mono text-muted uppercase tracking-widest">{claimInfo.rego}</p>
                   </div>
                   <p className="text-xs text-muted leading-relaxed">Including its full service history. To claim it, we'll send a 6-digit code to <strong className="text-foreground">{claimInfo.recipientEmail}</strong>.</p>
+                  {claimCodeError && <p role="alert" className="text-xs text-torqued-red font-bold">{claimCodeError}</p>}
                   {claimOtpSent ? (
                     <div className="space-y-3 pt-2">
                       <input
@@ -7343,34 +7410,25 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         placeholder="000000"
                         className="w-full text-center text-2xl font-black tracking-[0.4em] px-4 py-3 rounded-xl bg-background border border-border focus:outline-none focus:border-torqued-red/50"
                       />
-                      {claimError && <p className="text-xs text-torqued-red font-bold">{claimError}</p>}
-                      <button
+                                            <button
                         disabled={claimLoading || claimOtp.length !== 6}
                         onClick={async () => {
-                          setClaimLoading(true); setClaimError(null);
+                          setClaimLoading(true); setClaimCodeError(null);
                           try {
-                            // Verify OTP and get ownerId
-                            const vr = await fetch('/api/otp/verify', {
-                              method: 'POST', headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ email: claimInfo.recipientEmail, code: claimOtp }),
-                            });
-                            const vd = await vr.json();
-                            if (!vr.ok || !vd.ownerId) { setClaimError(vd.error || 'Incorrect code — try again.'); return; }
-                            // Execute transfer claim
+                            // The code proves they're the person invited; this claims the car and signs them in.
                             const cr = await fetch('/api/customer/claim-transfer', {
                               method: 'POST', headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ token: claimToken, ownerId: vd.ownerId }),
+                              body: JSON.stringify({ token: claimToken, code: claimOtp }),
                             });
                             const cd = await cr.json();
-                            if (!cr.ok) { setClaimError(cd.error || 'Could not claim vehicle.'); return; }
-                            // Bootstrap session for new user
-                            setCustomerOwnerId(vd.ownerId);
-                            setCustomerEmail(claimInfo.recipientEmail);
-                            setCustomerVerifiedAt(Date.now());
-                            persistCustomerSession({ ownerId: vd.ownerId, email: claimInfo.recipientEmail, rego: claimInfo.rego, vehicles: cd.vehicles || [] });
-                            setGarageVehicles(cd.vehicles || []);
+                            if (!cr.ok) { setClaimCodeError(cd.error || 'Could not claim vehicle.'); return; }
+                            const cars = (cd.vehicles || []).map((v: any) => ({ ...v, id: v.rego, variant: v.variant ?? undefined, mileage: v.mileage ?? 0, thumbnail: v.thumbnail ?? undefined }));
+                            setCustomerOwnerId(cd.ownerId);
+                            setCustomerEmail(cd.email);
+                            persistCustomerSession({ ownerId: cd.ownerId, email: cd.email, rego: cd.rego, vehicles: cars, token: cd.customerToken, pkGrant: cd.pkGrant });
+                            setGarageVehicles(cars);
                             setClaimDone(true);
-                          } catch { setClaimError('Something went wrong — please try again.'); }
+                          } catch { setClaimCodeError('Something went wrong — please try again.'); }
                           finally { setClaimLoading(false); }
                         }}
                         className="w-full py-2.5 rounded-xl bg-torqued-red text-white text-sm font-black disabled:opacity-40 hover:bg-red-600 transition-all flex items-center justify-center gap-2"
@@ -7382,16 +7440,16 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     <button
                       disabled={claimLoading}
                       onClick={async () => {
-                        setClaimLoading(true); setClaimError(null);
+                        setClaimLoading(true); setClaimCodeError(null);
                         try {
-                          const r = await fetch('/api/otp/send', {
+                          const r = await fetch('/api/customer/transfer-code', {
                             method: 'POST', headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ email: claimInfo.recipientEmail }),
+                            body: JSON.stringify({ token: claimToken }),
                           });
                           const d = await r.json();
-                          if (!r.ok) { setClaimError(d.error || 'Could not send code.'); return; }
+                          if (!r.ok) { setClaimCodeError(d.error || 'Could not send code.'); return; }
                           setClaimOtpSent(true);
-                        } catch { setClaimError('Network error — try again.'); }
+                        } catch { setClaimCodeError('Network error — try again.'); }
                         finally { setClaimLoading(false); }
                       }}
                       className="w-full py-2.5 rounded-xl bg-torqued-red text-white text-sm font-black disabled:opacity-40 hover:bg-red-600 transition-all flex items-center justify-center gap-2"
@@ -7974,7 +8032,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           setManualHistory(prev => prev.map((h, i) => i === originalIdx ? updated : h));
                           setHistoryVersion(v => v + 1);
                           setEditingLogIdx(null);
-                          if (item.id) await fetch('/api/customer/update-history', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.id, fields: { date: editLogDate, service: editLogService, provider: editLogProvider, mileage: editLogMileage, price: editLogPrice } }) }).catch(() => {});
+                          if (item.id) await customerFetch('/api/customer/update-history', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.id, fields: { date: editLogDate, service: editLogService, provider: editLogProvider, mileage: editLogMileage, price: editLogPrice } }) }).catch(() => {});
                         }}>Save Changes</Button>
                       </div>
                     </div>
