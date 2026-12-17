@@ -78,7 +78,7 @@ const VehicleHealthLookup: React.FC<{ mechanicId?: string }> = ({ mechanicId }) 
     if (!plate) return;
     setLoading(true); setInsights(null); setError(null);
     try {
-      const r = await fetch('/api/ai/health-insights', {
+      const r = await mechanicFetch('/api/ai/health-insights', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rego: plate, mechanic_id: mechanicId }),
       });
@@ -1508,7 +1508,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const openVehiclePhotos = async (rego: string) => {
     setVehiclePhotos(prev => ({ ...prev, [rego]: { ...prev[rego], open: true, loading: true, photos: prev[rego]?.photos || [], comment: prev[rego]?.comment || '' } }));
     try {
-      const r = await fetch(`/api/vehicle-photos/${rego}`);
+      const r = await mechanicFetch(`/api/vehicle-photos/${rego}`);
       const d = await r.json();
       setVehiclePhotos(prev => ({ ...prev, [rego]: { ...prev[rego], photos: d.photos || [], loading: false } }));
     } catch { setVehiclePhotos(prev => ({ ...prev, [rego]: { ...prev[rego], loading: false } })); }
@@ -1521,7 +1521,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         const reader = new FileReader(); reader.onload = () => res(reader.result as string); reader.onerror = rej; reader.readAsDataURL(file);
       });
       const comment = vehiclePhotos[rego]?.comment || '';
-      const r = await fetch('/api/vehicle-photos', {
+      const r = await mechanicFetch('/api/vehicle-photos', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rego, bookingId: bookingId || null, imageBase64: base64, comment, uploadedBy: profileData.name || 'mechanic' }),
       });
@@ -1653,7 +1653,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const job = incomingJobs.find(j => j.id === selectedJobId);
     const reg = job?.reg;
     if (!reg) { setJobHistory([]); return; }
-    fetch(`/api/history/${encodeURIComponent(reg)}`)
+    mechanicFetch(`/api/history/${encodeURIComponent(reg)}`)
       .then(r => r.json())
       .then(({ imported, jobs }) => {
         const fromImports = (imported || []).map((h: any, i: number) => {
@@ -1736,7 +1736,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const km = parseInt(entered.replace(/\D/g, ''), 10);
     if (!Number.isFinite(km) || km <= 0) { alert('Please enter a valid number.'); return; }
     try {
-      const r = await fetch(`/api/vehicles/${encodeURIComponent(reg)}/mileage`, {
+      const r = await mechanicFetch(`/api/vehicles/${encodeURIComponent(reg)}/mileage`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mileage: km, phase, bookingId: job.id }),
       });
@@ -5697,7 +5697,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       if (cj?.make) {
                         setColdForm(c => ({ ...c, make: c.make || cj.make || '', model: c.model || cj.model || '' }));
                       } else {
-                        const v = await fetch(`/api/vehicles/${encodeURIComponent(plate)}`).then(r => r.ok ? r.json() : null);
+                        const v = await mechanicFetch(`/api/vehicles/${encodeURIComponent(plate)}`).then(r => r.ok ? r.json() : null);
                         if (v) setColdForm(c => ({ ...c, make: c.make || v.make || '', model: c.model || v.model || '' }));
                       }
                       // Auto-fill customer name/email from most recent booking for this rego

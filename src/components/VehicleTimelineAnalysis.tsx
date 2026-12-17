@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { mechanicFetch } from '../lib/mechanicFetch';
 import { Sparkles } from 'lucide-react';
 import { Card } from './Card';
 import { cn } from '../utils';
@@ -19,14 +20,14 @@ export const VehicleTimelineAnalysis: React.FC<VehicleTimelineAnalysisProps> = (
     (async () => {
       try {
         const [vRes, hRes] = await Promise.all([
-          fetch(`/api/vehicles/${encodeURIComponent(rego)}`).then(r => r.ok ? r.json() : null).catch(() => null),
-          fetch(`/api/history/${encodeURIComponent(rego)}`).then(r => r.ok ? r.json() : { imported: [], jobs: [] }).catch(() => ({ imported: [], jobs: [] })),
+          mechanicFetch(`/api/vehicles/${encodeURIComponent(rego)}`).then(r => r.ok ? r.json() : null).catch(() => null),
+          mechanicFetch(`/api/history/${encodeURIComponent(rego)}`).then(r => r.ok ? r.json() : { imported: [], jobs: [] }).catch(() => ({ imported: [], jobs: [] })),
         ]);
         const history = [
           ...(hRes.imported || []).map((h: any) => ({ date: h.service_date, work: h.work_done, mileage: h.mileage })),
           ...(hRes.jobs || []).filter((j: any) => j.status === 'completed').map((j: any) => ({ date: j.completed_at || j.date, work: (j.service_ids || []).join(', ') })),
         ];
-        const r = await fetch('/api/ai/health-insights', {
+        const r = await mechanicFetch('/api/ai/health-insights', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ rego, make: vRes?.make, model: vRes?.model, year: vRes?.year, mileage: vRes?.mileage, history }),
         });

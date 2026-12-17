@@ -98,7 +98,7 @@ export const PrePurchaseInspection: React.FC<{
     if (!plate) return;
     setLooking(true); setVehicle(null);
     try {
-      const r = await fetch(`/api/vehicles/${encodeURIComponent(plate)}`);
+      const r = await mechanicFetch(`/api/vehicles/${encodeURIComponent(plate)}`);
       if (r.ok) {
         const d = await r.json();
         setVehicle({ make: d.make, model: d.model, submodel: d.variant || d.submodel, engine: d.engine || d.engine_code, year: d.year });

@@ -278,6 +278,86 @@ async function customerOwnsPlate(supabase: any, c: CustomerSession, rego: string
   return isCustomersOwnerId(supabase, c, data?.owner_id);
 }
 
+// ── Vehicle records (routes keyed by plate or booking id) ───
+// A car's history, photos and bookings are for its signed-in owner, and for a workshop the
+// owner has dealt with. Anyone else gets make/model/spec at most.
+type DataCaller = { customer: CustomerSession; mechanicId?: undefined } | { mechanicId: string; customer?: undefined };
+
+// Who is asking: a customer session, a workshop's Supabase sign-in, or nobody (null).
+async function readDataCaller(req: express.Request, res: express.Response): Promise<DataCaller | null> {
+  const token = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '')?.[1]?.trim();
+  if (!token) return null;
+  if (token.split('.').length === 3) {
+    const v = await verifyMechanicToken(token);
+    if (v.uid) return { mechanicId: v.uid };
+    if (v.status === 503) throw new Error(v.error);
+    return null;
+  }
+  const customer = await readCustomerSession(req, res);
+  return customer ? { customer } : null;
+}
+// Signed out → 401 (the apps ask them to verify again); signed in but not theirs → 404.
+const refuseData = (res: express.Response, caller: DataCaller | null) => caller
+  ? res.status(404).json({ error: 'Not found' })
+  : res.status(401).json({ error: 'Please sign in to continue.', code: 'auth_required' });
+
+async function workshopHasJob(supabase: any, mechanicId: string, rego: string): Promise<boolean> {
+  const { data, error } = await supabase.from('bookings').select('id').eq('mechanic_id', mechanicId).eq('vehicle_rego', rego).limit(1);
+  if (error) throw new Error(error.message);
+  return !!data?.length;
+}
+
+// May this workshop read the car's history? Yes with a link the owner approved, a job under
+// way or done, or a booking the owner made with them. A quote the workshop raised itself
+// isn't consent. Removing a workshop's access (My Garage) holds until a newer booking.
+async function workshopMaySeeHistory(supabase: any, mechanicId: string, rego: string): Promise<boolean> {
+  const link = await supabase.from('history_access_links').select('token').eq('mechanic_id', mechanicId)
+    .eq('rego', rego).eq('granted', true).gt('expires_at', new Date().toISOString()).limit(1);
+  if (link.error) throw new Error(link.error.message);
+  if (link.data?.length) return true;
+
+  const [jobs, vehicle] = await Promise.all([
+    supabase.from('bookings').select('status, customer_id, email, is_cold_quote, created_at').eq('mechanic_id', mechanicId).eq('vehicle_rego', rego),
+    supabase.from('vehicles').select('owner_id').eq('rego', rego).maybeSingle(),
+  ]);
+  if (jobs.error || vehicle.error) throw new Error((jobs.error || vehicle.error).message);
+  const ownerId = vehicle.data?.owner_id ? String(vehicle.data.owner_id) : null;
+  let ownerEmail: string | null = null;
+  if (ownerId) {
+    const { data, error } = await supabase.from('profiles').select('email').eq('id', ownerId).maybeSingle();
+    if (error) throw new Error(error.message);
+    ownerEmail = data?.email ?? null;
+  }
+  const consented = (jobs.data ?? []).filter((b: any) => ['in_progress', 'completed'].includes(b.status)
+    || (!b.is_cold_quote && !['cancelled', 'declined'].includes(b.status)
+      && !!ownerId && (String(b.customer_id) === ownerId || sameEmail(b.email, ownerEmail))));
+  if (!consented.length) return false;
+
+  const refs = [`rego:${rego}`, ...(ownerId ? [ownerId] : [])];
+  const { data: revs, error: revErr } = await supabase.from('mechanic_access_revocations').select('revoked_at').eq('mechanic_id', mechanicId).in('customer_ref', refs);
+  if (revErr) throw new Error(revErr.message);
+  const revokedAt = Math.max(0, ...(revs ?? []).map((r: any) => Date.parse(r.revoked_at) || 0));
+  return consented.some((b: any) => !revokedAt || Date.parse(b.created_at) > revokedAt);
+}
+
+async function mayReadCarRecords(supabase: any, caller: DataCaller | null, rego: string): Promise<boolean> {
+  if (!caller) return false;
+  return caller.customer ? customerOwnsPlate(supabase, caller.customer, rego) : workshopMaySeeHistory(supabase, caller.mechanicId!, rego);
+}
+// A booking is for its workshop and its customer.
+async function mayUseBooking(supabase: any, caller: DataCaller, booking: { id: any; mechanic_id?: any }): Promise<boolean> {
+  return caller.customer ? isCustomersBooking(supabase, caller.customer, booking.id) : String(booking.mechanic_id) === caller.mechanicId;
+}
+
+// Signed links in emails, so the customer can act without signing in first.
+const makeReviewToken = (bookingId: string) => signAdmin({ kind: 'review', bookingId: String(bookingId) }, 60 * 24 * 60 * 60 * 1000);
+const makeRescheduleToken = (bookingId: string, proposed: string) =>
+  signAdmin({ kind: 'reschedule-accept', bookingId: String(bookingId), proposed: String(proposed) }, 30 * 24 * 60 * 60 * 1000);
+const sameInstant = (a: unknown, b: unknown): boolean => {
+  const x = Date.parse(String(a)), y = Date.parse(String(b));
+  return Number.isFinite(x) && Number.isFinite(y) ? x === y : String(a) === String(b);
+};
+
 const GARAGE_FIELDS = 'rego, make, model, year, variant, mileage, thumbnail';
 async function garageOf(supabase: any, ownerId: string): Promise<any[]> {
   const { data, error } = await supabase.from('vehicles').select(GARAGE_FIELDS).eq('owner_id', ownerId);
@@ -761,7 +841,8 @@ app.post('/api/bookings/persist', async (req, res) => {
       customer_id: userId || null,
       mechanic_id: bookingData.mechanicId,
       vehicle_rego: bookingData.vehicleId || null,
-      status: bookingData.status || 'booked',
+      // Only the workshop marks a job under way or done (that also opens the car's history to it).
+      status: ['in_progress', 'completed'].includes(bookingData.status) ? 'booked' : bookingData.status || 'booked',
       payment_status: bookingData.paymentStatus || 'pending_payment',
       payment_method: bookingData.paymentMethod || null,
       date: bookingData.date || null,
@@ -988,6 +1069,25 @@ app.post('/api/vehicles/:rego/mileage', async (req, res) => {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
+    // A workshop writes to cars it has a job on, a customer to their own. A plate nobody
+    // owns yet can also be filled in while quoting, before there's an account.
+    const caller = await readDataCaller(req, res);
+    let allowed = false;
+    if (caller?.mechanicId) allowed = await workshopHasJob(supabase, caller.mechanicId, rego);
+    else {
+      const { data: v, error: vErr } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).maybeSingle();
+      if (vErr) throw new Error(vErr.message);
+      allowed = v?.owner_id ? !!caller?.customer && await isCustomersOwnerId(supabase, caller.customer, v.owner_id)
+        : !!caller || phase === 'customer';
+    }
+    if (!allowed) return refuseData(res, caller);
+    // A check-in/out reading is recorded against a job: the caller's job, on this car.
+    if (bookingId && (phase === 'in' || phase === 'out')) {
+      const { data: bk, error: bkErr } = await supabase.from('bookings').select('id, mechanic_id, vehicle_rego').eq('id', bookingId).maybeSingle();
+      if (bkErr) throw new Error(bkErr.message);
+      if (!caller || !bk || String(bk.vehicle_rego).toUpperCase() !== rego || !(await mayUseBooking(supabase, caller, bk))) return refuseData(res, caller);
+    }
+
     // Always update the system-wide record for this rego
     const { error } = await supabase.from('vehicles').update({ mileage: km }).eq('rego', rego);
     if (error) return res.status(500).json({ error: error.message });
@@ -1185,6 +1285,8 @@ app.get('/api/history/:rego', async (req, res) => {
     const rego = req.params.rego.toUpperCase().trim();
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.json({ imported: [], jobs: [] });
+    const caller = await readDataCaller(req, res);
+    if (!(await mayReadCarRecords(supabase, caller, rego))) return refuseData(res, caller);
     const [{ data: imported }, { data: jobs }] = await Promise.all([
       supabase.from('vehicle_history').select('*').eq('rego', rego).order('created_at', { ascending: false }),
       supabase.from('bookings').select('id, service_ids, quote_items, status, payment_status, total_price, date, created_at, mechanic_id, completed_at, mileage_out')
@@ -1205,7 +1307,7 @@ app.get('/api/history/:rego', async (req, res) => {
     res.json({ imported: imported ?? [], jobs: enriched });
   } catch (err) {
     console.error('[history]', err);
-    res.json({ imported: [], jobs: [] });
+    res.status(500).json({ error: 'Could not load the history', imported: [], jobs: [] });
   }
 });
 
@@ -2313,15 +2415,14 @@ app.post('/api/customer/check-plate', async (req, res) => {
       return res.json({ found: true, isNew: true });
     }
 
-    // Returning customer — get name and email
+    // Returning customer — their email, to send the code to
     const { data: profile } = await supabase
       .from('profiles')
-      .select('email, name')
+      .select('email')
       .eq('id', vehicle.owner_id)
       .single();
 
     const ownerEmail = profile?.email ?? null;
-    const customerName = profile?.name ?? null;
 
     if (!ownerEmail) return res.json({ found: true, isNew: true });
 
@@ -2337,7 +2438,7 @@ app.post('/api/customer/check-plate', async (req, res) => {
       }).catch(e => console.warn('[check-plate] OTP email failed:', e?.message));
     }
     return res.json({
-      found: true, isNew: false, customerName,
+      found: true, isNew: false,
       maskedEmail: maskEmail(ownerEmail), codeSent: true,
     });
   } catch (err) {
@@ -2821,6 +2922,17 @@ p{color:rgba(255,255,255,.75)}</style></head>
 </body></html>`);
 });
 
+// Put a plate on an account. A car already on file is claimed with an update (an upsert of
+// just plate + owner is rejected for the missing make and model); one already owned is left alone.
+async function linkPlate(supabase: any, rego: string, ownerId: string): Promise<void> {
+  const { data: car, error: findErr } = await supabase.from('vehicles').select('owner_id').eq('rego', rego).maybeSingle();
+  if (findErr) throw new Error(findErr.message);
+  const { error } = !car ? await supabase.from('vehicles').upsert({ rego, owner_id: ownerId }, { onConflict: 'rego' })
+    : !car.owner_id ? await supabase.from('vehicles').update({ owner_id: ownerId }).eq('rego', rego).is('owner_id', null)
+    : { error: null };
+  if (error) console.error('[register] plate not linked:', error.message);
+}
+
 // POST /api/customer/register — creates a new customer account from plate details
 app.post('/api/customer/register', async (req, res) => {
   try {
@@ -2859,7 +2971,7 @@ app.post('/api/customer/register', async (req, res) => {
         .single();
 
       if (existing) {
-        await supabase.from('vehicles').upsert({ rego: formattedRego, owner_id: existing.id }, { onConflict: 'rego' });
+        await linkPlate(supabase, formattedRego, existing.id);
         const r = await sendOtpCode(supabase, formattedRego, email, name);
         return res.json({ success: true, maskedEmail: r.maskedEmail, codeSent: true });
       }
@@ -2878,7 +2990,7 @@ app.post('/api/customer/register', async (req, res) => {
     }, { onConflict: 'id' });
 
     // Link vehicle to this customer (create the row if this plate is brand-new)
-    await supabase.from('vehicles').upsert({ rego: formattedRego, owner_id: userId }, { onConflict: 'rego' });
+    await linkPlate(supabase, formattedRego, userId);
 
     // Email a 6-digit verification code (consistent with every other customer OTP flow)
     const otp = await sendOtpCode(supabase, formattedRego, email, name);
@@ -4479,7 +4591,7 @@ app.post('/api/mechanic/car-ready', async (req, res) => {
 <p style="color:#555;font-size:14px;line-height:1.6">Your <strong>${vLabel}</strong> has been serviced by <strong>${mechDisplayName}</strong> and is ready for collection.</p>
 ${notesHtml}
 <p style="color:#555;font-size:13px;margin-top:16px">Head in at your convenience to pick it up. If you have any questions, reply to this email.</p>
-<a href="${getOrigin(req)}/customer?review_booking=${bookingId}&m=${booking.mechanic_id}" style="display:inline-block;background:#FF1800;color:#fff;font-weight:900;text-transform:uppercase;font-size:12px;letter-spacing:1px;text-decoration:none;padding:14px 28px;border-radius:10px;margin-top:20px">Rate your experience →</a>
+<a href="${getOrigin(req)}/customer?review_booking=${bookingId}&m=${booking.mechanic_id}&rt=${encodeURIComponent(makeReviewToken(bookingId))}" style="display:inline-block;background:#FF1800;color:#fff;font-weight:900;text-transform:uppercase;font-size:12px;letter-spacing:1px;text-decoration:none;padding:14px 28px;border-radius:10px;margin-top:20px">Rate your experience →</a>
 </div></div>`;
       await transporter.sendMail({
         from: MAIL_FROM(),
@@ -4498,7 +4610,7 @@ ${notesHtml}
 
 // ── Reviews ─────────────────────────────────────────────────
 // POST /api/reviews/request — mechanic marks a job complete; email the customer a review link
-app.post('/api/reviews/request', async (req, res) => {
+app.post('/api/reviews/request', requireMechanic(), async (req, res) => {
   try {
     const { bookingId } = req.body;
     if (!bookingId) return res.status(400).json({ error: 'bookingId required' });
@@ -4514,7 +4626,7 @@ app.post('/api/reviews/request', async (req, res) => {
     }).eq('id', bookingId);
 
     const origin = getOrigin(req);
-    const reviewUrl = `${origin}/customer?review_booking=${bookingId}&m=${booking.mechanic_id}`;
+    const reviewUrl = `${origin}/customer?review_booking=${bookingId}&m=${booking.mechanic_id}&rt=${encodeURIComponent(makeReviewToken(bookingId))}`;
     const ctx = await getBookingContext(bookingId);
     const mechName = ctx.mechanicName || 'your workshop';
     const vehicleLabel = ctx.vehicleLabel || `(${booking.vehicle_rego})`;
@@ -4543,19 +4655,35 @@ ${emailPara(`Thanks for booking your <strong>${vehicleLabel}</strong> with Torqu
   }
 });
 
-// POST /api/reviews/submit — customer submits a verified review
+// POST /api/reviews/submit — a review is for a real booking, by its customer (signed in, or
+// holding the link from the completion email), once. The workshop comes from the booking.
 app.post('/api/reviews/submit', async (req, res) => {
   try {
-    const { bookingId, mechanicId, rating, comment, email, name } = req.body;
-    if (!mechanicId || !rating) return res.status(400).json({ error: 'mechanicId and rating required' });
+    const { bookingId, rating, comment, reviewToken } = req.body;
+    const stars = parseInt(rating);
+    if (!bookingId || !Number.isFinite(stars)) return res.status(400).json({ error: 'bookingId and rating required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
-    await supabase.from('reviews').insert({
-      booking_id: bookingId || null, mechanic_id: mechanicId,
-      customer_email: email || null, customer_name: name || null,
-      rating: Math.max(1, Math.min(5, parseInt(rating))), comment: comment || null,
+    const rt = reviewToken ? readSigned(String(reviewToken)) : null;
+    if (!(rt?.kind === 'review' && rt.bookingId === String(bookingId))) {
+      const caller = await readDataCaller(req, res);
+      if (!caller?.customer || !(await isCustomersBooking(supabase, caller.customer, bookingId))) return refuseData(res, caller);
+    }
+    const { data: bk, error: bkErr } = await supabase.from('bookings').select('mechanic_id, email, customer_name').eq('id', bookingId).maybeSingle();
+    if (bkErr) throw new Error(bkErr.message);
+    if (!bk?.mechanic_id) return res.status(404).json({ error: 'Booking not found' });
+    const { data: dup, error: dupErr } = await supabase.from('reviews').select('id').eq('booking_id', bookingId).limit(1);
+    if (dupErr) throw new Error(dupErr.message);
+    if (dup?.length) return res.status(409).json({ error: 'This job has already been reviewed.' });
+    const mechanicId = String(bk.mechanic_id);
+
+    const { error: insErr } = await supabase.from('reviews').insert({
+      booking_id: bookingId, mechanic_id: mechanicId,
+      customer_email: bk.email || null, customer_name: bk.customer_name || null,
+      rating: Math.max(1, Math.min(5, stars)), comment: comment ? String(comment).slice(0, 2000) : null,
     });
+    if (insErr) throw new Error(insErr.message);
 
     // Recompute the mechanic's aggregate rating
     const { data: all } = await supabase.from('reviews').select('rating').eq('mechanic_id', mechanicId);
@@ -5993,13 +6121,8 @@ app.post('/api/ai/mechanic-assistant', requireMechanic(), async (req, res) => {
         supabase!.from('vehicle_history').select('service_date,work_done,mileage,provider,price').eq('rego', plate).order('service_date', { ascending: false }).limit(15),
         supabase!.from('bookings').select('id,status,service_ids,description,date,quoted_price,total_price,customer_name,email').eq('vehicle_rego', plate).eq('mechanic_id', mechanicId).order('created_at', { ascending: false }).limit(10),
       ]);
-      // Service history follows the same consent rule as the history-access flow:
-      // only this workshop's own customers' cars, or a customer-granted link.
-      let historyAllowed = !!bRes.data?.length;
-      if (!historyAllowed) {
-        const { data: granted } = await supabase!.from('history_access_links').select('token').eq('mechanic_id', mechanicId).eq('rego', plate).eq('granted', true).gt('expires_at', new Date().toISOString()).limit(1).maybeSingle();
-        historyAllowed = !!granted;
-      }
+      // Service history follows the same consent rule as everywhere else.
+      const historyAllowed = await workshopMaySeeHistory(supabase, mechanicId, plate);
       if (!historyAllowed) hRes.data = null;
       let ctx = '';
       if (vRes.data) {
@@ -7549,31 +7672,29 @@ Write 3–5 plain sentences in NZ English: start with the overall condition, the
 // Also accepts ?mechanic_id=<uuid> to restrict to vehicles that have come through that mechanic.
 app.post('/api/ai/health-insights', async (req, res) => {
   try {
-    const { rego, make, model, year, mileage, history: clientHistory, mechanic_id, ownerId } = req.body;
+    const { rego, make, model, year, mileage } = req.body;
+    const formattedRego = rego ? String(rego).toUpperCase().trim() : null;
+    if (!formattedRego) return res.status(400).json({ error: 'rego is required' });
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(503).json({ error: 'Database not configured' });
+
+    // The owner, or a workshop with a job on the car. A workshop without access to the
+    // car's records gets the maker's schedule with no history.
+    const caller = await readDataCaller(req, res);
+    let withHistory = false;
+    if (caller?.customer) {
+      withHistory = await customerOwnsPlate(supabase, caller.customer, formattedRego);
+      if (!withHistory) return refuseData(res, caller);
+      const { data: prof } = await supabase.from('profiles').select('ai_disabled').eq('id', caller.customer.ownerId).maybeSingle();
+      if (prof?.ai_disabled) return res.status(403).json({ error: 'AI features have been disabled for this account.' });
+    } else if (caller?.mechanicId) {
+      withHistory = await workshopMaySeeHistory(supabase, caller.mechanicId, formattedRego);
+      if (!withHistory && !(await workshopHasJob(supabase, caller.mechanicId, formattedRego))) return res.status(403).json({ error: 'This vehicle has not come through your system.' });
+    } else return refuseData(res, caller);
     if (!process.env.ANTHROPIC_API_KEY) return res.status(503).json({ error: 'AI not configured (add Anthropic API key).' });
 
-    const supabase = getSupabaseAdmin();
-    if (supabase && ownerId && !mechanic_id) {
-      const { data: prof } = await supabase.from('profiles').select('ai_disabled').eq('id', ownerId).maybeSingle();
-      if (prof?.ai_disabled) return res.status(403).json({ error: 'AI features have been disabled for this account.' });
-    }
-    const formattedRego = rego ? String(rego).toUpperCase().trim() : null;
-
-    // When called from the mechanic portal: verify the vehicle has come through this mechanic
-    // (cold quote recipient, future booking, or completed job).
-    if (mechanic_id && formattedRego && supabase) {
-      const { data: rel } = await supabase
-        .from('bookings')
-        .select('id')
-        .eq('mechanic_id', mechanic_id)
-        .eq('vehicle_rego', formattedRego)
-        .limit(1).maybeSingle();
-      if (!rel) return res.status(403).json({ error: 'This vehicle has not come through your system.' });
-    }
-
-    // Fetch authoritative history from the DB for the given rego (ignores stale client-provided history).
-    let history = clientHistory ?? [];
-    if (supabase && formattedRego) {
+    let history: any[] = [];
+    if (withHistory) {
       const [histRes, jobsRes] = await Promise.all([
         supabase.from('vehicle_history')
           .select('service_date, work_done, mileage, provider')
@@ -7610,7 +7731,7 @@ app.post('/api/ai/health-insights', async (req, res) => {
 
     // Also look up the vehicle record for make/model/year/mileage if not supplied
     let resolvedMake = make, resolvedModel = model, resolvedYear = year, resolvedMileage = mileage;
-    if (supabase && formattedRego && (!make || !model)) {
+    if (!make || !model) {
       const { data: veh } = await supabase.from('vehicles')
         .select('make, model, year, mileage').eq('rego', formattedRego).single();
       if (veh) {
@@ -8140,12 +8261,22 @@ app.get('/api/vehicle-photos/:rego', async (req, res) => {
   try {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(503).json({ error: 'DB unavailable' });
-    const rego = String(req.params.rego).toUpperCase();
+    const rego = String(req.params.rego).toUpperCase().trim();
+    const caller = await readDataCaller(req, res);
+    const all = await mayReadCarRecords(supabase, caller, rego);
+    // A workshop without access to the car's records still sees photos from its own jobs.
+    let ownJobs: string[] = [];
+    if (!all && caller?.mechanicId) {
+      const { data: jobs, error: jobErr } = await supabase.from('bookings').select('id').eq('mechanic_id', caller.mechanicId).eq('vehicle_rego', rego);
+      if (jobErr) throw jobErr;
+      ownJobs = (jobs ?? []).map((j: any) => String(j.id));
+    }
+    if (!all && !ownJobs.length) return refuseData(res, caller);
     const { data, error } = await supabase.from('vehicle_photos')
       .select('id, rego, booking_id, photo_url, comment, uploaded_by, created_at')
       .eq('rego', rego).order('created_at', { ascending: false });
     if (error) throw error;
-    res.json({ photos: data ?? [] });
+    res.json({ photos: (data ?? []).filter((ph: any) => all || ownJobs.includes(String(ph.booking_id))) });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed' });
   }
@@ -8158,7 +8289,17 @@ app.post('/api/vehicle-photos', async (req, res) => {
     if (!supabase) return res.status(503).json({ error: 'DB unavailable' });
     const { rego, bookingId, imageBase64, comment, uploadedBy } = req.body;
     if (!rego || !imageBase64) return res.status(400).json({ error: 'rego and imageBase64 required' });
-    const plate = String(rego).toUpperCase();
+    const plate = String(rego).toUpperCase().trim();
+    const caller = await readDataCaller(req, res);
+    const allowed = !!caller && (caller.customer
+      ? await customerOwnsPlate(supabase, caller.customer, plate)
+      : await workshopHasJob(supabase, caller.mechanicId!, plate));
+    if (!allowed) return refuseData(res, caller);
+    if (bookingId) {
+      const { data: bk, error: bkErr } = await supabase.from('bookings').select('id, mechanic_id, vehicle_rego').eq('id', bookingId).maybeSingle();
+      if (bkErr) throw bkErr;
+      if (!bk || String(bk.vehicle_rego).toUpperCase() !== plate || !(await mayUseBooking(supabase, caller!, bk))) return refuseData(res, caller);
+    }
 
     // Strip data URI prefix if present
     const base64Data = imageBase64.replace(/^data:image\/[a-z]+;base64,/, '');
@@ -8400,7 +8541,12 @@ app.post('/api/ai/summarize', async (req, res) => {
     if (historyId && style === 'title') {
       const supabase = getSupabaseAdmin();
       if (supabase) {
-        supabase.from('vehicle_history').update({ ai_summary: trimmed }).eq('id', historyId).then(() => {});
+        // The summary is saved onto the record only for someone who may read that car.
+        const caller = await readDataCaller(req, res);
+        const { data: rec } = await supabase.from('vehicle_history').select('rego').eq('id', historyId).maybeSingle();
+        if (rec?.rego && await mayReadCarRecords(supabase, caller, rec.rego)) {
+          await supabase.from('vehicle_history').update({ ai_summary: trimmed }).eq('id', historyId);
+        }
       }
     }
     res.json({ summary: trimmed });
@@ -8455,8 +8601,10 @@ app.get('/api/booking/:id/detail', async (req, res) => {
   try {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const caller = await readDataCaller(req, res);
+    if (!caller) return refuseData(res, caller);
     const { data: b } = await supabase.from('bookings').select('*').eq('id', req.params.id).single();
-    if (!b) return res.status(404).json({ error: 'Booking not found' });
+    if (!b || !(await mayUseBooking(supabase, caller, b))) return res.status(404).json({ error: 'Booking not found' });
 
     let vehicleLabel = `(${b.vehicle_rego})`;
     if (b.vehicle_rego) {
@@ -8658,7 +8806,7 @@ app.post('/api/mechanic/reschedule-request', async (req, res) => {
     const mech = mechanicName || ctx.mechanicName || 'Your workshop';
 
     if (ctx.email) {
-      const acceptLink = `https://torqued.site/customer?reschedule_accept=${encodeURIComponent(bookingId)}&proposed=${encodeURIComponent(proposedDate)}`;
+      const acceptLink = `https://torqued.site/customer?reschedule_accept=${encodeURIComponent(bookingId)}&proposed=${encodeURIComponent(proposedDate)}&t=${encodeURIComponent(makeRescheduleToken(bookingId, proposedDate))}`;
       const html = emailWrap(`<tr><td style="padding:36px 32px;">
 ${emailTitle('Reschedule Request')}
 ${emailGreeting(ctx.custName)}
@@ -8691,10 +8839,22 @@ ${emailPara('If you are happy with this new time, click below to confirm. Otherw
 // POST /api/mechanic/accept-reschedule — customer accepts a mechanic's proposed new date
 app.post('/api/mechanic/accept-reschedule', async (req, res) => {
   try {
-    const { bookingId, proposedDate } = req.body;
+    const { bookingId, proposedDate, token } = req.body;
     if (!bookingId || !proposedDate) return res.status(400).json({ error: 'bookingId and proposedDate required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+
+    // The customer accepts: from the signed link in the email, or signed in. Only the date
+    // the workshop proposed, and only while it's still open.
+    const link = token ? readSigned(String(token)) : null;
+    if (!(link?.kind === 'reschedule-accept' && link.bookingId === String(bookingId) && sameInstant(link.proposed, proposedDate))) {
+      const caller = await readDataCaller(req, res);
+      if (!caller?.customer || !(await isCustomersBooking(supabase, caller.customer, bookingId))) return refuseData(res, caller);
+    }
+    const { data: open, error: openErr } = await supabase.from('bookings').select('reschedule_status, reschedule_requested_date').eq('id', bookingId).maybeSingle();
+    if (openErr) throw new Error(openErr.message);
+    if (!open || open.reschedule_status !== 'pending' || !sameInstant(open.reschedule_requested_date, proposedDate))
+      return res.status(409).json({ error: 'This reschedule is no longer open. Check your booking for the current date.' });
 
     const { error } = await supabase.from('bookings').update({
       date: proposedDate,
@@ -8831,6 +8991,12 @@ app.get('/api/vehicles/:rego', async (req, res) => {
   const supabase = getSupabaseAdmin();
   if (!supabase) return res.status(500).json({ error: 'Database not configured' });
 
+  let caller: DataCaller | null = null;
+  try { caller = await readDataCaller(req, res); }
+  catch (err) { console.error('[vehicles]', err); return res.status(503).json({ error: 'Could not check your session. Please try again.' }); }
+  // A sign-in that no longer works must say so, not quietly return less.
+  if (req.headers.authorization && !caller) return refuseData(res, null);
+
   const { data, error } = await supabase
     .from('vehicles')
     .select('*, vehicle_specs(*)')
@@ -8838,6 +9004,17 @@ app.get('/api/vehicles/:rego', async (req, res) => {
     .single();
 
   if (error || !data) return res.status(404).json({ error: 'Vehicle not found' });
+
+  let full = false;
+  try {
+    full = caller?.customer ? await isCustomersOwnerId(supabase, caller.customer, data.owner_id)
+      : !!caller?.mechanicId && await workshopMaySeeHistory(supabase, caller.mechanicId, formattedRego);
+  } catch (err) { console.error('[vehicles]', err); return res.status(503).json({ error: 'Could not check access. Please try again.' }); }
+  if (!full) {
+    // What the car is, for quoting and inspections. Nothing about who owns it or what's been done.
+    const { rego, make, model, year, variant, vehicle_specs } = data as any;
+    return res.json({ rego, make, model, year, variant, vehicle_specs, ...(data.owner_id ? {} : { mileage: data.mileage }), history: [], limited: true });
+  }
 
   // Attach any saved/imported service history for this vehicle
   const { data: history } = await supabase
@@ -8850,8 +9027,7 @@ app.get('/api/vehicles/:rego', async (req, res) => {
     if (histMileages.length > 0) mileage = Math.max(...histMileages);
   }
 
-  // This lookup is open to anyone with a plate: never say whose car it is, or hand out the
-  // token from a pending transfer.
+  // Never hand out whose car it is, or the token from a pending transfer.
   const { owner_id: _o, pending_transfer_email: _e, pending_transfer_token: _t, pending_transfer_expires_at: _x, ...vehicle } = data as any;
   res.json({ ...vehicle, mileage, history: (history ?? []).map(({ owner_id: _h, ...h }: any) => h) });
 });

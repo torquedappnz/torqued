@@ -2011,7 +2011,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   }, [step, pkPrompted, rego, vehicle]);
 
   // Review flow (opened from the review link in the completion email)
-  const [reviewCtx, setReviewCtx] = useState<{ bookingId: string; mechanicId: string } | null>(null);
+  const [reviewCtx, setReviewCtx] = useState<{ bookingId: string; mechanicId: string; reviewToken?: string } | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewDone, setReviewDone] = useState(false);
@@ -2021,7 +2022,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const rb = params.get('review_booking');
     const m = params.get('m');
     if (rb && m) {
-      setReviewCtx({ bookingId: rb, mechanicId: m });
+      setReviewCtx({ bookingId: rb, mechanicId: m, reviewToken: params.get('rt') || undefined });
       window.history.replaceState({}, document.title, window.location.pathname);
     }
   }, []);
@@ -2082,9 +2083,9 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!bookingId || !proposed) return;
     window.history.replaceState({}, document.title, window.location.pathname);
     setRescheduleAcceptState('loading');
-    fetch('/api/mechanic/accept-reschedule', {
+    customerFetch('/api/mechanic/accept-reschedule', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bookingId, proposedDate: proposed }),
+      body: JSON.stringify({ bookingId, proposedDate: proposed, token: params.get('t') }),
     })
       .then(r => r.json())
       .then(d => {
@@ -2589,6 +2590,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       let verifiedVehicles = garageVehicles;
       if (verifyData.email) setCustomerEmail(verifyData.email);
       if (verifyData.ownerId) setCustomerOwnerId(verifyData.ownerId);
+      if (verifyData.name) setUserName(verifyData.name);
       if (Array.isArray(verifyData.vehicles) && verifyData.vehicles.length) {
         verifiedVehicles = verifyData.vehicles.map((r: any) => ({
           id: r.rego, rego: r.rego, make: r.make, model: r.model,
@@ -2631,7 +2633,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const current = () => carLoadRef.current === load;
     setManualHistory([]);
     try {
-      const res = await fetch(`/api/vehicles/${rego}`);
+      const res = await customerFetch(`/api/vehicles/${rego}`);
       if (!res.ok) throw new Error('Vehicle not found');
       const data = await res.json();
       if (!current()) return;
@@ -2974,7 +2976,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   const loadJobDetail = async (job: Job) => {
     try {
-      const r = await fetch(`/api/booking/${job.id}/detail`);
+      const r = await customerFetch(`/api/booking/${job.id}/detail`);
       const d = await r.json();
       if (r.ok) setJobDetail(prev => ({ ...prev, [job.id]: d }));
       return r.ok ? d : null;
@@ -3074,9 +3076,10 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       setHealthLoading(false);
       return;
     }
+    if (!garageUnlocked) return;
     setHealthInsights([]);
     setHealthLoading(true);
-    fetch('/api/ai/health-insights', {
+    customerFetch('/api/ai/health-insights', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -3100,7 +3103,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       })
       .catch((err) => { console.warn('[health-insights]', err?.message); })
       .finally(() => setHealthLoading(false));
-  }, [vehicle?.rego, historyVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [vehicle?.rego, historyVersion, garageUnlocked]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Vehicle photos
   const [vehiclePhotos, setVehiclePhotos] = useState<{ id: string; photo_url: string; comment: string; uploaded_by: string; created_at: string }[]>([]);
@@ -3110,7 +3113,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   useEffect(() => {
     const rego = vehicle?.rego;
     if (!rego || !garageUnlocked) return;
-    fetch(`/api/vehicle-photos/${rego}`).then(r => r.json()).then(d => setVehiclePhotos(d.photos || [])).catch(() => {});
+    customerFetch(`/api/vehicle-photos/${rego}`).then(r => r.json()).then(d => setVehiclePhotos(d.photos || [])).catch(() => {});
   }, [vehicle?.rego, garageUnlocked]);
 
   const uploadPhoto = async (file: File) => {
@@ -3121,7 +3124,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       const base64 = await new Promise<string>((res, rej) => {
         const reader = new FileReader(); reader.onload = () => res(reader.result as string); reader.onerror = rej; reader.readAsDataURL(file);
       });
-      const r = await fetch('/api/vehicle-photos', {
+      const r = await customerFetch('/api/vehicle-photos', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rego, imageBase64: base64, comment: photoComment, uploadedBy: 'customer' }),
       });
@@ -3138,7 +3141,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     let cancelled = false;
     (async () => {
       try {
-        const r = await fetch(`/api/history/${rego}`);
+        const r = await customerFetch(`/api/history/${rego}`);
         const d = await r.json();
         if (cancelled || !r.ok) return;
         const imported = (d.imported || []).map((h: any) => ({
@@ -3170,7 +3173,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vehicle?.rego]);
+  }, [vehicle?.rego, garageUnlocked]);
 
   // Summarise long work descriptions into a short 5-word headline, cached in vehicle_history.ai_summary.
   useEffect(() => {
@@ -3184,7 +3187,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       const key = h.service;
       if (!key || key.length < 40 || h.ai_summary || histSummaries[key]) return;
       try {
-        const r = await fetch('/api/ai/summarize', {
+        const r = await customerFetch('/api/ai/summarize', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: key, style: 'title', historyId: h.id }),
         });
@@ -4108,7 +4111,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         const km = parseInt(mileage, 10);
                         const plate = (vehicle?.rego || rego || '').toUpperCase();
                         if (plate && Number.isFinite(km) && km > 0) {
-                          fetch(`/api/vehicles/${encodeURIComponent(plate)}/mileage`, {
+                          customerFetch(`/api/vehicles/${encodeURIComponent(plate)}/mileage`, {
                             method: 'POST', headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ mileage: km, phase: 'customer' }),
                           }).catch(() => {});
@@ -7566,15 +7569,21 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     placeholder="Tell us about the work, communication, value… (optional)"
                     className="w-full bg-background border border-border rounded-xl px-4 py-3 text-sm text-foreground placeholder:text-muted focus:outline-none focus:border-torqued-red min-h-[90px]"
                   />
+                  {reviewError && <p className="text-sm text-torqued-red text-center font-semibold" role="alert">{reviewError}</p>}
                   <div className="flex gap-3">
                     <Button fullWidth className="bg-torqued-red text-white" onClick={async () => {
+                      setReviewError(null);
                       try {
-                        await fetch('/api/reviews/submit', {
+                        const r = await customerFetch('/api/reviews/submit', {
                           method: 'POST', headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ bookingId: reviewCtx.bookingId, mechanicId: reviewCtx.mechanicId, rating: reviewRating, comment: reviewComment, email: customerEmail, name: userName }),
+                          body: JSON.stringify({ bookingId: reviewCtx.bookingId, rating: reviewRating, comment: reviewComment, reviewToken: reviewCtx.reviewToken }),
                         });
-                        setReviewDone(true);
-                      } catch {}
+                        if (r.ok) { setReviewDone(true); return; }
+                        const d = await r.json().catch(() => ({}));
+                        setReviewError(r.status === 401 || r.status === 404
+                          ? 'Sign in to My Garage, then open the review link again.'
+                          : (d.error || 'Could not send your review. Please try again.'));
+                      } catch { setReviewError('Could not send your review. Please try again.'); }
                     }}>Submit Review</Button>
                     <Button variant="ghost" onClick={() => setReviewCtx(null)}>Skip</Button>
                   </div>
