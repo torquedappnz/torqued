@@ -1,9 +1,8 @@
 import { startRegistration, startAuthentication, browserSupportsWebAuthn, browserSupportsWebAuthnAutofill, WebAuthnAbortService } from '@simplewebauthn/browser';
 import { supabase } from './supabase';
+import { CUSTOMER_SESSION_KEY } from './customerFetch';
 
 export type ActorType = 'customer' | 'mechanic' | 'admin';
-
-const CUSTOMER_SESSION_KEY = 'torqued_customer_session';
 
 export const passkeysSupported = () => {
   try { return browserSupportsWebAuthn(); } catch { return false; }
@@ -91,6 +90,7 @@ export interface PasskeyAuthResult {
   ownerId?: string | null;
   vehicles?: any[];
   vt?: string | null;
+  customerToken?: string | null;
   pkGrant?: string | null;
 }
 
