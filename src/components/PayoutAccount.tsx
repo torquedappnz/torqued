@@ -22,8 +22,10 @@ export async function savePayoutAccount(bankName: string, bankNumber: string): P
 
 const day = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-NZ', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' });
 
-/** The workshop's bank account for payouts, its Torqued account number, and what has been paid. */
-export const PayoutAccount: React.FC = () => {
+/** The workshop's bank account for payouts, its Torqued account number, and what has been paid.
+ *  `profile` shows it as a full section of the Profile page, with how payouts appear on a statement. */
+export const PayoutAccount: React.FC<{ variant?: 'card' | 'profile' }> = ({ variant = 'card' }) => {
+  const isProfile = variant === 'profile';
   const [account, setAccount] = useState<Account | null>(null);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState('');
@@ -52,14 +54,31 @@ export const PayoutAccount: React.FC = () => {
   const form = editing || (account && !account.bankNumber);
 
   return (
-    <Card className="p-5 space-y-4 bg-card border-border">
-      <div className="flex items-center justify-between gap-3 flex-wrap">
+    <Card className={isProfile ? 'p-6 space-y-4 bg-card border-border' : 'p-5 space-y-4 bg-card border-border'}>
+      <div className={isProfile ? 'flex items-center justify-between gap-3 flex-wrap border-b border-border pb-4' : 'flex items-center justify-between gap-3 flex-wrap'}>
         <div className="flex items-center gap-2">
-          <Landmark size={18} className="text-torqued-red" />
-          <h3 className="text-sm font-black text-foreground">Payout bank account</h3>
+          <Landmark size={isProfile ? 20 : 18} className="text-torqued-red" />
+          <h3 className={isProfile ? 'text-xl text-foreground' : 'text-sm font-black text-foreground'}>{isProfile ? 'Payment Details' : 'Payout bank account'}</h3>
         </div>
         {account && <p className="text-xs text-muted">Torqued account <span className="font-mono font-bold text-foreground">{account.accountNo}</span></p>}
       </div>
+      {isProfile && (
+        <div className="space-y-3">
+          <p className="text-sm text-muted leading-relaxed">Where Torqued pays you. Every Monday we pay what your customers paid online for jobs completed the week before, less card processing fees. Cash and EFTPOS you take yourself stay with you. No commission.</p>
+          {account && (
+            <div className="grid grid-cols-3 gap-2 text-center">
+              {[['Particulars', 'Torqued'], ['Code', 'DDMMYY'], ['Reference', account.accountNo]].map(([k, v]) => (
+                <div key={k} className="rounded-xl border border-border bg-background px-2 py-2.5 min-w-0">
+                  <p className="text-[10px] font-bold uppercase tracking-normal sm:tracking-wider text-muted">{k}</p>
+                  <p className="text-sm font-semibold font-mono text-foreground break-all">{v}</p>
+                </div>
+              ))}
+              <p className="col-span-3 text-[11px] text-muted text-left">How each payout shows on your bank statement. The code is the Sunday the week ended, e.g. 131226 for 13 December 2026.</p>
+            </div>
+          )}
+          {account && !account.bankNumber && <p className="text-sm font-semibold text-foreground">Add your bank account so we can pay you.</p>}
+        </div>
+      )}
       {!account && !error && <p className="text-sm text-muted">Loading…</p>}
       {account && !form && (
         <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -84,7 +103,7 @@ export const PayoutAccount: React.FC = () => {
         </div>
       )}
       {error && <p role="alert" className="text-xs font-bold text-torqued-red">{error}</p>}
-      {account && account.payouts.length === 0 && <p className="text-xs text-muted">Paid weekly for completed jobs your customers paid for through Torqued, less card processing fees.</p>}
+      {account && account.payouts.length === 0 && !isProfile && <p className="text-xs text-muted">Paid weekly for completed jobs your customers paid for through Torqued, less card processing fees.</p>}
       {account && account.payouts.length > 0 && (
         <div className="border-t border-border pt-3 overflow-x-auto">
           <table className="w-full text-xs text-left">
@@ -103,7 +122,7 @@ export const PayoutAccount: React.FC = () => {
               ))}
             </tbody>
           </table>
-          <p className="text-[11px] text-muted mt-2">On your bank statement: Particulars Torqued, Code as above, Reference {account.accountNo}.</p>
+          {!isProfile && <p className="text-[11px] text-muted mt-2">On your bank statement: Particulars Torqued, Code as above, Reference {account.accountNo}.</p>}
         </div>
       )}
     </Card>

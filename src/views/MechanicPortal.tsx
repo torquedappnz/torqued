@@ -2747,6 +2747,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           </div>
         </Card>
 
+        <PayoutAccount variant="profile" />
+
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
           <Card className="p-6 space-y-6">
              <div className="flex items-center gap-2 border-b border-black/5 pb-4 mb-4">
