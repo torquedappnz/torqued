@@ -2107,154 +2107,20 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   // Promo Code and Email confirmation states
   
-  const [emittedEmailHtml, setEmittedEmailHtml] = useState<string | null>(null);
-  const [emittedMechanicHtml, setEmittedMechanicHtml] = useState<string | null>(null);
-  const [emittedDropoffHtml, setEmittedDropoffHtml] = useState<string | null>(null);
-  const [emittedServiceReminderHtml, setEmittedServiceReminderHtml] = useState<string | null>(null);
-  const [emittedSmsText, setEmittedSmsText] = useState<string | null>(null);
 
-  const [showEmailModal, setShowEmailModal] = useState(false);
 
-  // Email Sandbox UI states
-  const [selectedEmailTab, setSelectedEmailTab] = useState<'customer' | 'mechanic' | 'dropoff' | 'service' | 'sms'>('customer');
-  const [testEmailAddress, setTestEmailAddress] = useState('sri.140nz@gmail.com');
-  const [isSendingTest, setIsSendingTest] = useState(false);
-  const [testSendStatus, setTestSendStatus] = useState<'idle' | 'success' | 'failed'>('idle');
-  const [testSendStatusMsg, setTestSendStatusMsg] = useState('');
-
+  // The server writes the email from the saved booking, so save before calling this.
   const triggerEmailConfirmation = async (job: any) => {
     try {
-      const mechanic = realMechanics.find(m => m.id === (job.mechanicId || selectedMechanic?.id)) || selectedMechanic || null;
-      const serviceNames = job.serviceIds.map((id: string) => SERVICES.find(s => s.id === id)?.name || id);
-      const rawDate = job.date || selectedDate || '';
-      let formattedDate = rawDate;
-      if (rawDate) {
-        const d = new Date(rawDate);
-        if (!isNaN(d.getTime())) formattedDate = d.toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-      }
-      const custName = userProfile?.name || userName || (job.email || userProfile?.email || user?.email || '').split('@')[0] || '';
-
-      // A booking is a quote request (not a paid booking) when every service on it
-      // has no instant price — the mechanic must send a manual quote within 1
-      // business hour, so the emails must NOT say "payment confirmed".
-      const isQuoteRequest = Array.isArray(job.serviceIds) && job.serviceIds.length > 0
-        && job.serviceIds.every((id: string) => isQuoteJob(id));
-
-      const payload = {
-        email: job.email || userProfile?.email || user?.email || customerEmail || 'customer@torqued.nz',
-        customerName: custName,
-        bookingId: job.id,
-        date: formattedDate,
-        time: selectedTime || '09:00 AM',
-        readyTime: estimatedReadyTime || '04:30 PM',
-        vehicle: vehicle ? `${vehicle.year} ${vehicle.make} ${vehicle.model}` : '',
-        plate: vehicle?.plate || vehicle?.rego || '',
-        mechanicName: mechanic?.name || 'Your Workshop',
-        mechanicAddress: mechanic?.address || '',
-        mechanicId: mechanic?.id || job.mechanicId || '',
-        paymentMethod: job.paymentMethod || 'Credit / Debit',
-        services: serviceNames,
-        price: job.totalPrice,
-        paymentOption: paymentOption,
-        depositPaid: job.depositPaid,
-        isQuoteRequest,
-      };
-
-      const res = await fetch('/api/email/confirm-booking', {
+      await customerFetch('/api/email/confirm-booking', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ bookingId: job.id, readyTime: estimatedReadyTime || '' }),
       });
-      if (res.ok) {
-        const result = await res.json();
-        if (result.html) setEmittedEmailHtml(result.html);
-        if (result.mechanicHtml) setEmittedMechanicHtml(result.mechanicHtml);
-        if (result.dropoffHtml) setEmittedDropoffHtml(result.dropoffHtml);
-        if (result.serviceReminderHtml) setEmittedServiceReminderHtml(result.serviceReminderHtml);
-        if (result.smsText) setEmittedSmsText(result.smsText);
-      }
     } catch (err) {
       console.error('Trigger confirmation mail error:', err);
     }
   };
-
-  const handleSendTestSingle = async () => {
-    if (!testEmailAddress) {
-      setTestSendStatus('failed');
-      setTestSendStatusMsg('Recipient email is required.');
-      return;
-    }
-    
-    setIsSendingTest(true);
-    setTestSendStatus('idle');
-    setTestSendStatusMsg('');
-    
-    try {
-      const servicesArray = latestBooking 
-        ? latestBooking.serviceIds.map(id => SERVICES.find(s => s.id === id)?.name || id)
-        : selectedServices.map(id => SERVICES.find(s => s.id === id)?.name || id);
-
-      const payload = {
-        recipient: testEmailAddress,
-        templateType: selectedEmailTab,
-        bookingData: {
-          customerName: userProfile?.name || userName || '',
-          bookingId: latestBooking?.id || '',
-          date: latestBooking?.date || selectedDate,
-          time: selectedTime || '09:00 AM',
-          readyTime: estimatedReadyTime || '04:30 PM',
-          vehicle: vehicle ? `${vehicle.year} ${vehicle.make} ${vehicle.model}` : '',
-          plate: vehicle?.rego || '',
-          mechanicName: selectedMechanic?.name || 'your selected mechanic',
-          mechanicAddress: selectedMechanic?.address || 'your mechanics address',
-          paymentMethod: latestBooking?.paymentMethod || paymentMethod || 'Credit / Debit',
-          services: servicesArray.length > 0 ? servicesArray : ['Full Dual-Clutch Transmission (DCT) Service & Calibration'],
-          price: latestBooking?.totalPrice || 349.00,
-          paymentOption: paymentOption,
-          depositPaid: latestBooking?.depositPaid || 0,
-  
-  
-        }
-      };
-
-      const res = await fetch('/api/email/send-test-single', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      
-      if (res.ok) {
-        const result = await res.json();
-        if (result.sentRealEmail) {
-          setTestSendStatus('success');
-          setTestSendStatusMsg(`Successfully dispatched LIVE SMTP email directly to ${testEmailAddress}! Check your inbox!`);
-        } else if (result.smtpError) {
-          setTestSendStatus('failed');
-          setTestSendStatusMsg(`SMTP CONFIG ERROR: Direct dispatch failed. The mail server responded: "${result.smtpError}". Please verify host port, TLS protocol, and authentication logins.`);
-        } else {
-          setTestSendStatus('success');
-          setTestSendStatusMsg(`SIMULATED: Fallback log printed in terminal! SMTP credentials not configured yet, but template generated successfully!`);
-        }
-      } else {
-        const errJson = await res.json();
-        setTestSendStatus('failed');
-        setTestSendStatusMsg(errJson.error || 'Failed to dispatch test email.');
-      }
-    } catch (e) {
-      console.error(e);
-      setTestSendStatus('failed');
-      setTestSendStatusMsg(e instanceof Error ? e.message : 'Failed to connect to backend server endpoint.');
-    } finally {
-      setIsSendingTest(false);
-    }
-  };
-
-  // Automatically fetch rendered email templates when the email sandbox modal is loaded
-  useEffect(() => {
-    if (showEmailModal && latestBooking) {
-      triggerEmailConfirmation(latestBooking);
-    }
-  }, [showEmailModal, latestBooking]);
 
   // Custom Embedded Stripe states
 
@@ -2559,7 +2425,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (key === draftSavedKeyRef.current) return;
     const t = setTimeout(() => {
       draftSavedKeyRef.current = key;
-      fetch('/api/booking/draft', {
+      customerFetch('/api/booking/draft', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3870,7 +3736,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         localStorage.setItem('pending_booking', JSON.stringify(newJob));
 
         // Persist via service role so it shows in mechanic/admin portals even for anonymous customers
-        customerFetch('/api/bookings/persist', {
+        await customerFetch('/api/bookings/persist', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             bookingData: { ...newJob, email: customerEmail || userProfile?.email || user?.email || null, customerName: catalogCustomerName, customerPhone: catalogQuoteItems.customerPhone, quoteItems: catalogQuoteItems },
@@ -3936,15 +3802,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       return;
     }
 
-    // Default local & auth fallback (Finance Now, pending approvals, etc.)
-    if (user) {
-      customerFetch('/api/bookings/persist', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          bookingData: { ...newJob, email: customerEmail || userProfile?.email || user.email || null, customerName: catalogCustomerName, customerPhone: catalogQuoteItems.customerPhone, quoteItems: catalogQuoteItems },
-        }),
-      }).catch(e => console.error('Failed to persist booking:', e));
-    }
+    // Pay-later options (Finance Now, pending approvals): saved like any other booking.
+    await customerFetch('/api/bookings/persist', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bookingData: { ...newJob, email: customerEmail || userProfile?.email || user?.email || null, customerName: catalogCustomerName, customerPhone: catalogQuoteItems.customerPhone, quoteItems: catalogQuoteItems },
+      }),
+    }).catch(e => console.error('Failed to persist booking:', e));
     setActiveJobs(prev => [...prev, newJob]);
     setLatestBooking(newJob);
     // Send email for fallback
@@ -6094,8 +5958,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 </div>
               </div>
             </Card>
-
-            {/* Email Preview Terminal Button */}
 
             <div className="pt-8 space-y-6 max-w-md mx-auto">
               <Button 
@@ -8387,186 +8249,6 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     <Send size={18} />
                   </button>
                 </div>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* Dynamic Email Confirmation Layout Modal */}
-      <AnimatePresence>
-        {showEmailModal && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-md">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96, y: 15 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 15 }}
-              className="bg-background border border-border w-full max-w-4xl h-[88vh] rounded-3xl overflow-hidden flex flex-col shadow-2xl relative"
-            >
-              {/* Header */}
-              <div className="p-6 border-b border-border bg-card">
-                <div className="flex justify-between items-start gap-4">
-                  <div className="space-y-1">
-                    <span className="text-[9px] font-black uppercase text-torqued-red tracking-widest leading-none">Otago Service Relay Operations</span>
-                    <h3 className="text-xl font-black uppercase tracking-tight text-foreground">Interactive Email & SMS Terminal</h3>
-                    <p className="text-xs text-muted">Verify secure consumer dispatches and active Otago mechanic alerts.</p>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setShowEmailModal(false);
-                      setTestSendStatus('idle');
-                    }}
-                    className="w-10 h-10 rounded-full bg-card border border-border flex items-center justify-center hover:bg-background text-foreground transition-colors font-bold text-sm"
-                  >
-                    ✕
-                  </button>
-                </div>
-
-                {/* Tab Selector */}
-                <div className="flex flex-wrap items-center gap-1.5 mt-5 border-t border-border/50 pt-4">
-                  {[
-                    { id: 'customer', label: '1. Client Confirmation', icon: <Mail size={12} /> },
-                    { id: 'mechanic', label: '2. Workshop Dispatch', icon: <Wrench size={12} /> },
-                    { id: 'dropoff', label: '3. 12h Dropoff Alert', icon: <Clock size={12} /> },
-                    { id: 'service', label: '4. Service Reminder', icon: <Info size={12} /> },
-                    { id: 'sms', label: '5. SMS Secure Notice', icon: <Smartphone size={12} /> },
-                  ].map(tab => (
-                    <button
-                      key={tab.id}
-                      onClick={() => {
-                        setSelectedEmailTab(tab.id as any);
-                        setTestSendStatus('idle');
-                      }}
-                      className={cn(
-                        "flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold uppercase transition-all",
-                        selectedEmailTab === tab.id
-                          ? "bg-torqued-red text-white shadow-md shadow-torqued-red/10"
-                          : "bg-background text-muted hover:text-foreground hover:bg-muted border border-border/80"
-                      )}
-                    >
-                      {tab.icon}
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* View Content Canvas */}
-              <div className="flex-1 bg-zinc-100 p-2 overflow-hidden relative dark:bg-zinc-950">
-                {selectedEmailTab === 'sms' ? (
-                  <div className="flex items-center justify-center h-full bg-zinc-200 p-4 dark:bg-zinc-900 rounded-2xl overflow-y-auto">
-                    <div className="w-full max-w-xs bg-black rounded-[40px] p-4 pt-10 pb-10 shadow-2xl border-[6px] border-zinc-800 relative my-auto">
-                      <div className="absolute top-3 left-1/2 -translate-x-1/2 w-20 h-4 bg-black rounded-full flex justify-center items-center">
-                        <div className="w-10 h-1 bg-zinc-800 rounded-full" />
-                      </div>
-                      <div className="bg-zinc-950 rounded-[28px] p-4 text-white min-h-[220px] flex flex-col justify-between font-sans">
-                        <div className="flex items-center gap-2 border-b border-zinc-900 pb-2 mb-4">
-                          <div className="w-8 h-8 rounded-full bg-torqued-red flex items-center justify-center font-bold text-xs text-white">TQ</div>
-                          <div>
-                            <p className="text-xs font-bold text-zinc-100">Torqued NZ</p>
-                            <p className="text-[9px] text-zinc-500">Secure Direct Notify</p>
-                          </div>
-                        </div>
-                        <div className="bg-zinc-900/80 border border-zinc-800/50 rounded-2xl p-3.5 text-xs text-zinc-200 leading-relaxed font-semibold self-end shadow-md max-w-[90%] relative">
-                          {emittedSmsText || (latestBooking ? `TORQUED: Booking Ref #${latestBooking.id} is confirmed for vehicle (${vehicle ? `${vehicle.year} ${vehicle.make} ${vehicle.model}` : vehicle?.rego || ''} - ${vehicle?.rego || ''}). Drop off date is ${latestBooking.date} @ ${selectedTime}.` : 'Booking confirmation SMS will appear here.')}
-                        </div>
-                        <div className="text-[8px] text-zinc-600 text-center font-mono mt-4">Authorized Otago Dispatch Hub</div>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  (() => {
-                    let activeHtml = '';
-                    if (selectedEmailTab === 'customer') activeHtml = emittedEmailHtml || '';
-                    else if (selectedEmailTab === 'mechanic') activeHtml = emittedMechanicHtml || '';
-                    else if (selectedEmailTab === 'dropoff') activeHtml = emittedDropoffHtml || '';
-                    else if (selectedEmailTab === 'service') activeHtml = emittedServiceReminderHtml || '';
-
-                    return (
-                      <iframe
-                        title="Email Template Sandbox Preview"
-                        srcDoc={activeHtml || `
-                          <html>
-                            <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background-color: #150402; color: white; margin: 0; padding: 20px; box-sizing: border-box; text-align: center;">
-                              <div>
-                                <p style="font-size: 16px; font-weight: bold; margin-bottom: 8px; color: #FF1800; letter-spacing: 0.5px;">⌛ GENERATING DYNAMIC DATA STYLES</p>
-                                <p style="font-size: 11px; color: rgba(255,255,255,0.6); max-width: 320px; line-height: 1.5; margin: 0 auto;">Establishing secure connection to mail delivery network. Please confirm booking details if preview results do not update automatically.</p>
-                              </div>
-                            </body>
-                          </html>
-                        `}
-                        className="w-full h-full border-0 rounded-2xl bg-white"
-                        referrerPolicy="no-referrer"
-                      />
-                    );
-                  })()
-                )}
-              </div>
-
-              {/* SMTP Sandbox Send test console */}
-              <div className="p-4 bg-card border-t border-border flex flex-col md:flex-row items-center gap-3.5 justify-between">
-                <div className="flex items-center gap-2.5 w-full md:w-auto">
-                  <div className="p-2 bg-torqued-red/10 text-torqued-red rounded-xl">
-                    <Mail size={16} />
-                  </div>
-                  <div className="space-y-0.5 text-left">
-                    <span className="text-[10px] font-black uppercase text-muted tracking-wide leading-none">SMTP Relay Test</span>
-                    <h4 className="text-xs font-extrabold text-foreground leading-none">DELIVER DRAFT COPIES TO INBOX</h4>
-                  </div>
-                </div>
-
-                <div className="flex gap-2 w-full md:w-auto flex-1 max-w-lg">
-                  <input
-                    type="email"
-                    placeholder="Recipient e.g. sri.140nz@gmail.com"
-                    value={testEmailAddress || ''}
-                    onChange={(e) => setTestEmailAddress(e.target.value)}
-                    className="flex-1 bg-background text-sm px-3 py-2 rounded-xl border border-border focus:outline-none focus:border-torqued-red text-foreground font-semibold placeholder:text-muted/40 h-10"
-                  />
-                  <Button
-                    onClick={handleSendTestSingle}
-                    disabled={isSendingTest || selectedEmailTab === 'sms'}
-                    className="bg-torqued-red hover:bg-torqued-red/90 text-white font-black text-xs uppercase px-5 rounded-xl shrink-0 h-10 flex gap-2 items-center shadow-lg shadow-torqued-red/10"
-                  >
-                    {isSendingTest ? (
-                      <>
-                        <div className="w-3.5 h-3.5 border-2 border-border border-t-white rounded-full animate-spin" />
-                        Relaying...
-                      </>
-                    ) : (
-                      <>
-                        <Send size={12} />
-                        Dispatch live test
-                      </>
-                    )}
-                  </Button>
-                </div>
-              </div>
-
-              {/* Notifications */}
-              {testSendStatus !== 'idle' && (
-                <div className={cn(
-                  "px-6 py-2.5 border-t text-xs font-bold font-mono tracking-tight text-center sm:text-left",
-                  testSendStatus === 'success' ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-500" : "bg-red-500/10 border-red-500/20 text-red-500"
-                )}>
-                  {testSendStatus === 'success' ? '✓ ' : '✗ '} {testSendStatusMsg}
-                </div>
-              )}
-
-              {/* Close Footer controls */}
-              <div className="p-5 border-t border-border bg-card flex justify-between items-center bg-card/50">
-                <p className="text-[9px] text-muted font-black uppercase tracking-wider">
-                  SPEC: RACING COAL (#150402) & SOLID SCARLET (#FF1800)
-                </p>
-                <Button
-                  onClick={() => {
-                    setShowEmailModal(false);
-                    setTestSendStatus('idle');
-                  }}
-                  className="bg-zinc-800 hover:bg-zinc-700 hover:text-white border border border-border text-foreground font-black text-xs uppercase px-6 h-11 rounded-xl shadow-md"
-                >
-                  Close Terminal
-                </Button>
               </div>
             </motion.div>
           </div>

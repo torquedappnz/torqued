@@ -615,8 +615,14 @@ function emailPara(html: string): string {
   return `<p style="margin:0 0 16px;font-family:${EMAIL_BODY_FONT};font-size:14px;line-height:1.6;color:#374151;">${html}</p>`;
 }
 
+// For anything a person typed that goes into an email.
+const PLATE_RE = /^[A-Z0-9][A-Z0-9 -]{0,9}$/;
+function plainText(v: unknown): string {
+  return String(v ?? '').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 function emailGreeting(name: string | null | undefined): string {
-  return emailPara(`Kia ora${name ? ` <strong>${name.split(' ')[0]}</strong>` : ''},`);
+  return emailPara(`Kia ora${name ? ` <strong>${plainText(name.split(' ')[0])}</strong>` : ''},`);
 }
 
 function generateMagicEmailHtml(rego: string, link: string, appLink?: string, customerName?: string): string {
@@ -681,7 +687,8 @@ ${emailPara(copy.text)}
 </td></tr>`);
 }
 
-function generateMechanicConfirmEmailHtml(name: string, link: string): string {
+function generateMechanicConfirmEmailHtml(rawName: string, link: string): string {
+  const name = plainText(rawName);
   return emailWrap(`<tr><td style="padding:36px 32px;text-align:center;">
 <span style="display:inline-block;background:rgba(255,24,0,.08);color:${EMAIL_RED};font-size:9px;font-weight:900;letter-spacing:2px;text-transform:uppercase;padding:5px 12px;border-radius:6px;font-family:${EMAIL_BODY_FONT};">PARTNER HUB</span>
 <div style="margin:18px 0 0;">${emailTitle('Your workshop account is ready')}</div>
@@ -933,27 +940,34 @@ ${emailPara(`Kind regards,<br/><strong>The Torqued Team</strong>`)}
 // POST /api/booking/draft — upsert the in-progress booking for this rego+email.
 // Any new activity resets the reminder clock (reminder_sent_at cleared) so the
 // nudge only fires after the customer has genuinely gone quiet.
-app.post('/api/booking/draft', async (req, res) => {
+app.post('/api/booking/draft', requireCustomer, async (req, res) => {
   try {
-    const { rego, email, name, mechanicId, mechanicName, serviceIds, serviceLabels, estimatedTotal } = req.body;
+    const { rego, name, mechanicId, serviceIds, estimatedTotal } = req.body;
     const cleanRego = String(rego || '').toUpperCase().trim();
-    const cleanEmail = String(email || '').trim().toLowerCase();
-    const cleanName = String(name || '').trim();
-    // Name is required (not just email) so the recovery email can always greet
-    // the customer by name — never a generic "there" fallback.
-    if (!cleanRego || !cleanEmail.includes('@') || !cleanName || !Array.isArray(serviceIds) || serviceIds.length === 0)
-      return res.status(400).json({ error: 'rego, name, email and serviceIds required' });
+    // The reminder goes to the signed-in customer's own address, never one from the request.
+    const { ownerId, email } = customerOf(req);
+    const cleanEmail = email.trim().toLowerCase();
+    const ids: string[] = (Array.isArray(serviceIds) ? serviceIds : []).filter((x: any) => typeof x === 'string' && Object.hasOwn(EMAIL_SERVICE_NAMES, x)).slice(0, 30);
+    if (!PLATE_RE.test(cleanRego) || ids.length === 0) return res.status(400).json({ error: 'rego and serviceIds required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const [{ data: me }, { data: shop }] = await Promise.all([
+      supabase.from('profiles').select('name').eq('id', ownerId).maybeSingle(),
+      mechanicId ? supabase.from('profiles').select('id, name').eq('id', mechanicId).maybeSingle() : Promise.resolve({ data: null as any }),
+    ]);
+    // Name is required (not just email) so the recovery email can always greet
+    // the customer by name — never a generic "there" fallback.
+    const cleanName = String(me?.name || name || '').trim().slice(0, 80);
+    if (!cleanName) return res.status(400).json({ error: 'name required' });
 
     const { error } = await supabase.from('draft_bookings').upsert({
       rego: cleanRego,
       customer_email: cleanEmail,
       customer_name: cleanName,
-      mechanic_id: mechanicId || null,
-      mechanic_name: mechanicName || null,
-      service_ids: serviceIds,
-      service_labels: Array.isArray(serviceLabels) ? serviceLabels : [],
+      mechanic_id: shop?.id || null,
+      mechanic_name: shop?.name || null,
+      service_ids: ids,
+      service_labels: ids.map(x => EMAIL_SERVICE_NAMES[x]),
       estimated_total: Number(estimatedTotal) || null,
       status: 'draft',
       reminder_sent_at: null,
@@ -1022,13 +1036,19 @@ async function sweepAbandonedDrafts(): Promise<{ sent: number; scanned: number; 
       .select('id');
     if (!claimed?.length) continue;
 
-    const firstName = String(d.customer_name).trim().split(' ')[0];
-    const mechName = d.mechanic_name || 'Torqued';
-    const labels: string[] = Array.isArray(d.service_labels) && d.service_labels.length
-      ? d.service_labels : (Array.isArray(d.service_ids) ? d.service_ids : []);
-    const jobsList = labels.join(', ');
+    // Only an address with a Torqued account gets a reminder.
+    const { data: account } = await supabase.from('profiles').select('id')
+      .ilike('email', likeExact(String(d.customer_email || '').trim())).limit(1);
+    if (!account?.length || !PLATE_RE.test(String(d.rego || ''))) continue;
+    const { data: shop } = d.mechanic_id
+      ? await supabase.from('profiles').select('name').eq('id', d.mechanic_id).maybeSingle()
+      : { data: null };
+    const firstName = plainText(String(d.customer_name).trim().split(' ')[0]);
+    const mechName = shop?.name || 'Torqued';
+    const jobsList = (Array.isArray(d.service_ids) ? d.service_ids : [])
+      .map((x: string) => Object.hasOwn(EMAIL_SERVICE_NAMES, x) ? EMAIL_SERVICE_NAMES[x] : 'Service').join(', ');
     const v = vehicleByRego.get(d.rego);
-    const vehicleLabel = v ? `${titleCase(v.make)} ${titleCase(v.model)} (${d.rego})` : d.rego;
+    const vehicleLabel = plainText(v ? `${titleCase(v.make)} ${titleCase(v.model)} (${d.rego})` : d.rego);
     // 7-day resume token → lands the customer straight back in their garage
     // resumeDraftId lets verify-link hand the frontend back everything needed
     // to resume exactly where they left off (jobs + chosen mechanic), instead
@@ -2964,7 +2984,9 @@ app.post('/api/customer/register', async (req, res) => {
     if (!rego || !name || !email) {
       return res.status(400).json({ error: 'rego, name, and email are required' });
     }
-    const formattedRego = (rego as string).toUpperCase().trim();
+    const formattedRego = String(rego).toUpperCase().trim();
+    // The plate is printed in the code email, so it has to be a plate.
+    if (!PLATE_RE.test(formattedRego)) return res.status(400).json({ error: 'Enter a valid plate.' });
 
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
@@ -3203,40 +3225,61 @@ const SERVICE_NAMES: Record<string, string> = {
   spark_plugs: 'Spark Plugs', cabin_filter: 'Cabin Air Filter', brake_fluid: 'Brake Fluid Flush',
 };
 
-// Build the booking-confirmation emails from the ACTUAL persisted booking row (so an in-app/Stripe
-// booking's email always matches what was booked) and dispatch them. Used by the Stripe webhook.
-async function sendBookingConfirmationEmails(bookingId: string) {
+// Names as the website shows them.
+const EMAIL_SERVICE_NAMES: Record<string, string> = {
+  ...SERVICE_NAMES, oil: 'Standard Service', timing: 'Cambelt / Timing Chain', timing_chain_full: 'Full Timing Chain Replacement',
+  transmission: 'Transmission Service', coolant_flush: 'Coolant Flush', ignition_coils: 'Ignition Coils',
+  water_pump: 'Water Pump Replacement', thermostat_housing: 'Thermostat Housing Replacement',
+  ppi: 'Pre-Purchase Inspection', differential: 'Differential Fluid Service',
+};
+
+// A booking's confirmation goes out once. The column (migration 085) holds that across
+// server instances; until it exists this set stops repeats within one.
+const confirmedInMemory = new Set<string>();
+async function claimConfirmation(supabase: any, id: string): Promise<boolean> {
+  const { data, error } = await supabase.from('bookings').update({ confirmation_sent_at: new Date().toISOString() })
+    .eq('id', id).is('confirmation_sent_at', null).select('id');
+  if (!error) return !!data?.length;
+  if (!/confirmation_sent_at/.test(error.message)) throw new Error(error.message);
+  if (confirmedInMemory.has(id)) return false;
+  confirmedInMemory.add(id);
+  return true;
+}
+async function releaseConfirmation(supabase: any, id: string): Promise<void> {
+  confirmedInMemory.delete(id);
+  await supabase.from('bookings').update({ confirmation_sent_at: null }).eq('id', id);
+}
+
+// Email the confirmation for a saved booking to its customer and its workshop. Everything
+// in it comes from the database. Returns whether it was sent.
+async function sendBookingConfirmationEmails(bookingId: string, opts: { to?: string; readyTime?: string } = {}): Promise<boolean> {
   const supabase = getSupabaseAdmin();
-  if (!supabase) return;
-  const { data: b } = await supabase.from('bookings').select('*').eq('id', bookingId).single();
-  if (!b || !b.email) { console.log('[booking-email] no booking/email for', bookingId); return; }
+  if (!supabase) return false;
+  const { data: b } = await supabase.from('bookings').select('*').eq('id', bookingId).maybeSingle();
+  const to = opts.to || b?.email;
+  if (!b || !to) { console.log('[booking-email] no booking/email for', bookingId); return false; }
+  // A diagnostic booked with other work is saved as two jobs under one reference.
+  const { data: split } = await supabase.from('bookings').select('*').eq('transaction_id', bookingId);
+  const parts = (split ?? []).filter((r: any) => r.mechanic_id === b.mechanic_id);
+  const rows = parts.length ? parts : [b];
 
   // Resolve the customer's real name so the email greets them properly (never "Dear Customer").
   let custName = b.customer_name || '';
-  if (!custName && (b.customer_id || b.vehicle_rego)) {
-    let ownerId = b.customer_id;
-    if (!ownerId && b.vehicle_rego) {
-      const { data: v0 } = await supabase.from('vehicles').select('owner_id').eq('rego', b.vehicle_rego).single();
-      ownerId = v0?.owner_id;
-    }
-    if (ownerId) {
-      const { data: p } = await supabase.from('profiles').select('name').eq('id', ownerId).single();
-      custName = p?.name || '';
-    }
+  if (!custName && b.customer_id) {
+    const { data: p } = await supabase.from('profiles').select('name').eq('id', b.customer_id).maybeSingle();
+    custName = p?.name || '';
   }
 
-  let vehicleLabel = `(${b.vehicle_rego})`;
   const plate = b.vehicle_rego || '';
-  if (b.vehicle_rego) {
-    const { data: v } = await supabase.from('vehicles').select('make, model, year').eq('rego', b.vehicle_rego).single();
+  let vehicleLabel = `(${plate})`;
+  if (plate) {
+    const { data: v } = await supabase.from('vehicles').select('make, model, year').eq('rego', plate).maybeSingle();
     if (v?.make) vehicleLabel = `${v.year ? v.year + ' ' : ''}${v.make} ${v.model || ''}`.trim();
   }
-  let mechanicName = '', mechanicAddress = '', mechanicEmail = '';
-  if (b.mechanic_id) {
-    const { data: m } = await supabase.from('profiles').select('name, address, email').eq('id', b.mechanic_id).single();
-    mechanicName = m?.name || ''; mechanicAddress = m?.address || ''; mechanicEmail = m?.email || '';
-  }
-  const serviceNames: string[] = (b.service_ids || []).map((id: string) => SERVICE_NAMES[id] || id);
+  const { data: m } = b.mechanic_id
+    ? await supabase.from('profiles').select('name, address, email').eq('id', b.mechanic_id).maybeSingle()
+    : { data: null };
+  const serviceNames: string[] = [...new Set<string>(rows.flatMap((r: any) => r.service_ids || []))].map(id => EMAIL_SERVICE_NAMES[id] || id);
   if (serviceNames.length === 0 && b.description) serviceNames.push(b.description);
 
   const when = b.date ? new Date(b.date) : null;
@@ -3245,35 +3288,45 @@ async function sendBookingConfirmationEmails(bookingId: string) {
     : (b.date || '');
   const timeStr = when && !isNaN(when.getTime())
     ? when.toLocaleTimeString('en-NZ', { hour: '2-digit', minute: '2-digit' }) : '';
-  const price = b.quoted_price != null ? Number(b.quoted_price) : (Number(b.total_price) || 0);
+  const price = rows.reduce((t: number, r: any) => t + bookingPaidAmount(r), 0);
+  const paid = rows.every((r: any) => r.payment_status === 'confirmed');
+  // The ready estimate is worked out on the customer's screen; only a plain time gets through.
+  const readyTime = /^((next|same) day, )?\d{1,2}:\d{2}\s?[ap]m( [a-z]{3,9},? \d{1,2} [a-z]{3,9})?$/i.test(opts.readyTime || '') ? opts.readyTime! : '';
 
   const data = {
-    customerName: custName || 'there', bookingId: b.id, date: dateStr, time: timeStr,
-    readyTime: '', vehicle: vehicleLabel, plate, mechanicName, mechanicAddress,
-    paymentMethod: 'Card / Apple Pay', services: serviceNames, price: String(price),
-    paymentOption: 'Paid in full', depositPaid: false, promoApplied: false, promoDiscount: '0',
+    customerName: plainText(custName || 'there'), bookingId: plainText(b.id), date: plainText(dateStr), time: plainText(timeStr),
+    readyTime, vehicle: plainText(vehicleLabel), plate: plainText(plate), email: plainText(b.email),
+    mechanicName: plainText(m?.name), mechanicAddress: plainText(m?.address),
+    paymentMethod: plainText(b.payment_method || 'Card'), services: serviceNames.map(plainText), price: String(price),
+    paymentOption: paid ? 'full' : 'unpaid', depositPaid: false, promoApplied: false, promoDiscount: '0',
+    isQuoteRequest: !paid && !(price > 0),
   };
 
   const transporter = getMailTransporter();
-  if (!transporter) { console.log('[booking-email] no SMTP transporter; skipped for', bookingId); return; }
-  const fromAddress = MAIL_FROM();
+  if (!transporter) { console.log('[booking-email] no SMTP transporter; skipped for', bookingId); return false; }
+  if (!(await claimConfirmation(supabase, bookingId))) return false;
+  const from = MAIL_FROM();
+  const quote = data.isQuoteRequest;
   try {
     await transporter.sendMail({
-      from: fromAddress, to: b.email,
-      subject: `Booking Confirmed: Ref #${b.id} (${vehicleLabel})`,
+      from, to,
+      subject: `${quote ? 'Quote Requested' : 'Booking Confirmed'}: Ref #${b.id} (${vehicleLabel})`,
       html: generateBookingEmailHtml(data),
     });
-    if (mechanicEmail) {
-      await transporter.sendMail({
-        from: fromAddress, to: mechanicEmail, replyTo: b.email,
-        subject: `[New Torqued Booking] Ref #${b.id} - ${vehicleLabel} (${plate})`,
-        html: generateMechanicEmailHtml(data),
-      });
-    }
-    console.log(`[booking-email] confirmation sent for ${b.id} → ${b.email}`);
   } catch (e) {
     console.error('[booking-email] dispatch failed:', (e as Error).message);
+    await releaseConfirmation(supabase, bookingId);
+    return false;
   }
+  if (m?.email) {
+    await transporter.sendMail({
+      from, to: m.email, replyTo: to,
+      subject: `${quote ? '[Torqued Quote Request]' : '[New Torqued Booking]'} Ref #${b.id} - ${vehicleLabel} (${plate})`,
+      html: generateMechanicEmailHtml(data),
+    }).catch(e => console.error('[booking-email] workshop copy failed:', e?.message));
+  }
+  console.log(`[booking-email] confirmation sent for ${b.id}`);
+  return true;
 }
 
 // Insert an in-app notification (resolves owner/rego from the booking when needed).
@@ -5973,6 +6026,12 @@ app.post('/api/mechanic/resend', async (req, res) => {
 
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+
+    // Only to an existing workshop account. Say the same either way.
+    const { data: account, error: accErr } = await supabase.from('profiles').select('id')
+      .ilike('email', likeExact(String(email).trim())).eq('role', 'mechanic').limit(1);
+    if (accErr) return res.status(500).json({ error: accErr.message });
+    if (!account?.length) return res.json({ success: true });
 
     const origin = getOrigin(req);
     // A magic link works for an existing (unconfirmed) user: clicking it confirms
@@ -9117,7 +9176,7 @@ app.post('/api/customer/add-vehicle', requireCustomer, async (req, res) => {
     const { rego, make, model, year, variant, mileage } = req.body;
     const { ownerId } = customerOf(req);
     const formattedRego = String(rego || '').toUpperCase().trim();
-    if (!/^[A-Z0-9][A-Z0-9 -]{0,9}$/.test(formattedRego)) return res.status(400).json({ error: 'Enter a valid plate.' });
+    if (!PLATE_RE.test(formattedRego)) return res.status(400).json({ error: 'Enter a valid plate.' });
     const supabase = getSupabaseAdmin()!;
 
     const { data: existing, error: findErr } = await supabase
@@ -9768,7 +9827,7 @@ ${emailPara(`Your <strong>${vehicle}</strong> booking is confirmed. Reference: <
     <td style="padding:12px 0 6px;font-family:${EMAIL_BODY_FONT};font-size:13px;font-weight:700;color:${EMAIL_DARK};">Total (incl. GST)</td>
     <td style="padding:12px 0 6px;text-align:right;font-family:monospace;font-size:18px;font-weight:900;color:${EMAIL_RED};">$${finalPrice.toFixed(2)}</td>
   </tr>
-  <tr><td colspan="2"><span style="background:${EMAIL_DARK};color:#fff;padding:4px 10px;border-radius:6px;font-family:${EMAIL_BODY_FONT};font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:1px;">${paymentOption === 'deposit' ? 'Deposit paid' : 'Paid in full'} via ${paymentMethod}</span></td></tr>
+  <tr><td colspan="2"><span style="background:${EMAIL_DARK};color:#fff;padding:4px 10px;border-radius:6px;font-family:${EMAIL_BODY_FONT};font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:1px;">${paymentOption === 'deposit' ? 'Deposit paid' : paymentOption === 'unpaid' ? 'Not paid yet' : 'Paid in full'} via ${paymentMethod}</span></td></tr>
 </table>
 ${bookingId ? bookingManageButtonsHtml(String(bookingId)) : ''}
 </td></tr>`);
@@ -9844,7 +9903,7 @@ ${emailPara(`A customer has requested a price for the work below. <strong>No ins
   return emailWrap(`<tr><td style="padding:36px 32px;">
 ${emailTitle(`New Job: #${bookingId}`)}
 ${emailGreeting(mechanicName)}
-${emailPara(`A new booking has been assigned to your workshop. Payment is confirmed — please prepare for the drop-off below.`)}
+${emailPara(`A new booking has been assigned to your workshop. ${paymentOption === 'unpaid' ? 'Payment has not been received yet — check before starting work.' : 'Payment is confirmed — please prepare for the drop-off below.'}`)}
 
 <table width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0;border-radius:12px;overflow:hidden;border:1px solid #e8e4df;">
   <tr><td style="background:#f7f4f0;padding:14px 18px;">
@@ -9878,7 +9937,7 @@ ${emailPara(`A new booking has been assigned to your workshop. Payment is confir
     <td style="padding:12px 0 6px;font-family:${EMAIL_BODY_FONT};font-size:13px;font-weight:700;color:${EMAIL_DARK};">Job value (incl. GST)</td>
     <td style="padding:12px 0 6px;text-align:right;font-family:monospace;font-size:18px;font-weight:900;color:${EMAIL_RED};">$${finalPrice.toFixed(2)}</td>
   </tr>
-  <tr><td colspan="2"><span style="background:${EMAIL_DARK};color:#fff;padding:4px 10px;border-radius:6px;font-family:${EMAIL_BODY_FONT};font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:1px;">${paymentOption === 'deposit' ? 'Deposit paid' : 'Paid in full'} via ${paymentMethod}</span></td></tr>
+  <tr><td colspan="2"><span style="background:${EMAIL_DARK};color:#fff;padding:4px 10px;border-radius:6px;font-family:${EMAIL_BODY_FONT};font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:1px;">${paymentOption === 'deposit' ? 'Deposit paid' : paymentOption === 'unpaid' ? 'Not paid yet' : 'Paid in full'} via ${paymentMethod}</span></td></tr>
 </table>
 </td></tr>`);
 }
@@ -10102,240 +10161,22 @@ app.get('/api/stripe/verify-session', async (req, res) => {
   }
 });
 
-// Endpoint 3: Dynamic HTML Email Sender Matching Torqued Design language
-app.post('/api/email/confirm-booking', async (req, res) => {
+// POST /api/email/confirm-booking { bookingId, readyTime } — send a booking's confirmation.
+// Only for the signed-in customer's own booking, to their verified address and its workshop,
+// with the contents taken from the saved booking, once.
+app.post('/api/email/confirm-booking', requireCustomer, async (req, res) => {
   try {
-    const data = req.body;
-
-    // Enrich from the actual booking so the email never shows client placeholders
-    // ("Your Workshop", "your mechanics address", etc.) — always real-world data.
-    if (data.bookingId) {
-      try {
-        const ctx = await getBookingContext(data.bookingId);
-        if (ctx.mechanicName) data.mechanicName = ctx.mechanicName;
-        if (ctx.custName) data.customerName = ctx.custName;
-        if (ctx.email && (!data.email || isPlaceholderEmail(data.email))) data.email = ctx.email;
-        if (ctx.vehicleLabel && (!data.vehicle || /your/i.test(String(data.vehicle)))) data.vehicle = ctx.vehicleLabel;
-        const sa = getSupabaseAdmin();
-        if (sa && data.mechanicId) {
-          const { data: mp } = await sa.from('profiles').select('name, address, phone').eq('id', data.mechanicId).maybeSingle();
-          if (mp?.address) data.mechanicAddress = mp.address;
-          if (mp?.name) data.mechanicName = mp.name;
-          if (mp?.phone) data.mechanicPhone = mp.phone;
-        }
-      } catch (e) { console.warn('[confirm-booking] enrich failed:', (e as Error).message); }
-    }
-    const recipientEmail = data.email || 'customer@torqued.nz';
-
-    // Generate beautiful racing red themed HTML email confirmations and reminders
-    const emailHtmlHtml = generateBookingEmailHtml(data);
-    const mechanicHtml = generateMechanicEmailHtml(data);
-    const dropoffHtml = generateDropoffReminderEmailHtml(data);
-    const serviceReminderHtml = generateServiceReminderEmailHtml(data);
-    const smsText = `TORQUED: Booking Ref #${data.bookingId} is confirmed at ${data.mechanicName}! Drop off your vehicle (${data.vehicle} - ${data.plate}) on ${data.date} at ${data.time} at ${data.mechanicAddress}.`;
-
-    // Initialise mail SMTP transporter if present in environment settings
-    const transporter = getMailTransporter();
-    let sentRealEmail = false;
-
-    if (transporter) {
-      try {
-        const fromAddress = MAIL_FROM();
-        
-        const custSubject = data.isQuoteRequest
-          ? `Quote Requested: Ref #${data.bookingId} (${data.vehicle})`
-          : `Booking Confirmed: Ref #${data.bookingId} (${data.vehicle})`;
-        const mechSubject = data.isQuoteRequest
-          ? `[Torqued Quote Request] Ref #${data.bookingId} - ${data.vehicle} (${data.plate})`
-          : `[New Torqued Booking] Ref #${data.bookingId} - ${data.vehicle} (${data.plate})`;
-
-        // Dispatch Customer Confirmation Email
-        await transporter.sendMail({
-          from: fromAddress,
-          to: recipientEmail,
-          subject: custSubject,
-          html: emailHtmlHtml
-        });
-
-        // Dispatch Mechanic alert — only if a real mechanic email is known
-        let mechanicEmailSent = '';
-        const realMechanicEmail = data.mechanicEmail && !String(data.mechanicEmail).includes('@torqued-partner.co.nz')
-          ? String(data.mechanicEmail).trim() : null;
-        if (!realMechanicEmail && data.mechanicId) {
-          // Look up real email from DB
-          const sa = getSupabaseAdmin();
-          if (sa) {
-            const { data: mp } = await sa.from('profiles').select('email').eq('id', data.mechanicId).single();
-            if (mp?.email) {
-              await transporter.sendMail({
-                from: fromAddress, to: mp.email,
-                subject: mechSubject,
-                html: mechanicHtml,
-              });
-              mechanicEmailSent = mp.email;
-            }
-          }
-        } else if (realMechanicEmail) {
-          await transporter.sendMail({
-            from: fromAddress, to: realMechanicEmail,
-            subject: mechSubject,
-            html: mechanicHtml,
-          });
-          mechanicEmailSent = realMechanicEmail;
-        }
-
-        // NOTE: drop-off 12h reminder is NOT sent here — it fires via a scheduled cron
-        // job when the booking is actually 12h away. Sending it immediately would be wrong.
-
-        // NOTE: the 12-month service reminder is intentionally NOT sent here.
-        // Scheduled reminders should only fire when actually due (future cron),
-        // not on booking/registration.
-
-        sentRealEmail = true;
-        console.log(`Confirmation email sent to ${recipientEmail}${mechanicEmailSent ? ` + mechanic ${mechanicEmailSent}` : ''}`);
-      } catch (smtpErr) {
-        console.error('SMTP live booking dispatch failed, falling back to simulated output:', smtpErr);
-        return res.json({
-          success: true,
-          sentRealEmail: false,
-          smtpError: smtpErr instanceof Error ? smtpErr.message : 'SMTP Connection Error',
-          recipient: recipientEmail,
-          html: emailHtmlHtml,
-          mechanicHtml,
-          dropoffHtml,
-          serviceReminderHtml,
-          smsText
-        });
-      }
-    } else {
-      console.log('\n--- [SIMULATED ELECTRONIC DELIVERY] ---');
-      console.log(`To: ${recipientEmail}`);
-      console.log(`Subject: Booking Confirmed: Ref #${data.bookingId}`);
-      console.log(`SMS: ${smsText}`);
-      console.log('-----------------------------------------\n');
-    }
-
-    res.json({
-      success: true,
-      sentRealEmail,
-      recipient: recipientEmail,
-      html: emailHtmlHtml,
-      mechanicHtml,
-      dropoffHtml,
-      serviceReminderHtml,
-      smsText
-    });
+    const bookingId = String(req.body?.bookingId || '');
+    if (!bookingId) return res.status(400).json({ error: 'bookingId required' });
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const customer = customerOf(req);
+    if (!(await isCustomersBooking(supabase, customer, bookingId))) return res.status(404).json({ error: 'Booking not found' });
+    const sent = await sendBookingConfirmationEmails(bookingId, { to: customer.email, readyTime: String(req.body?.readyTime || '') });
+    res.json({ success: true, sentRealEmail: sent });
   } catch (err) {
-    console.error('Error initiating email dispatch:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to dispatch email conformation' });
-  }
-});
-
-// Endpoint 4: Direct Single Template Email Dispatch Test
-app.post('/api/email/send-test-single', async (req, res) => {
-  try {
-    const { recipient, templateType, bookingData } = req.body;
-    if (!recipient || !templateType) {
-      return res.status(400).json({ error: 'recipient and templateType are required' });
-    }
-
-    const defaultData = {
-      customerName: 'Sri',
-      bookingId: 'TQ-998A-DNDN',
-      date: 'Tuesday, 26 May 2026',
-      time: '09:00 AM',
-      readyTime: '04:30 PM',
-      vehicle: 'Audi R8 V10 Plus',
-      plate: 'RAH190',
-      mechanicName: 'your selected mechanic',
-      mechanicAddress: 'your mechanics address',
-      paymentMethod: 'Credit / Debit',
-      services: ['Full Dual-Clutch Transmission (DCT) Service & Calibration', 'Europack Haldex Fluid Refresh', 'Custom Diagnostics Audit'],
-      price: '349.00',
-      paymentOption: 'full',
-      depositPaid: '349.00',
-      promoApplied: true,
-      promoDiscount: '219.00'
-    };
-
-    const finalData = { ...defaultData, ...bookingData, email: recipient };
-
-    let html = '';
-    let subject = '';
-    
-    switch (templateType) {
-      case 'customer':
-        html = generateBookingEmailHtml(finalData);
-        subject = `🔥 [Torqued NZ Test] Booking Confirmed: Ref #${finalData.bookingId}`;
-        break;
-      case 'mechanic':
-        html = generateMechanicEmailHtml(finalData);
-        subject = `⚙️ [Torqued Hub Test] LIVE Workshop Dispatch: Ref #${finalData.bookingId}`;
-        break;
-      case 'dropoff':
-        html = generateDropoffReminderEmailHtml(finalData);
-        subject = `⏰ [Torqued NZ Test] Live Reminder: Drop-off in 12 Hours`;
-        break;
-      case 'service':
-        html = generateServiceReminderEmailHtml(finalData);
-        subject = `🔧 [Torqued Service Advisory Test] Scheduled DCT Calibration Reminder`;
-        break;
-      case 'otp': {
-        const testCode = '123456';
-        html = generateOtpEmailHtml(finalData.plate || 'RAH190', testCode);
-        subject = `${testCode} is your Torqued verification code`;
-        break;
-      }
-      default:
-        return res.status(400).json({ error: 'Invalid templateType' });
-    }
-
-    const SMS = `TORQUED TEST: Booking Ref #${finalData.bookingId} is confirmed for vehicle (${finalData.vehicle} - ${finalData.plate}). Drop off time: ${finalData.time}!`;
-
-    const transporter = getMailTransporter();
-    let sentRealEmail = false;
-
-    if (transporter) {
-      try {
-        const fromAddress = MAIL_FROM();
-        await transporter.sendMail({
-          from: fromAddress,
-          to: recipient,
-          subject,
-          html
-        });
-        sentRealEmail = true;
-      } catch (smtpErr) {
-        console.error('SMTP test direct dispatch failed, falling back to simulated output:', smtpErr);
-        return res.json({
-          success: true,
-          sentRealEmail: false,
-          smtpError: smtpErr instanceof Error ? smtpErr.message : 'SMTP Connection Refused/Auth Failure',
-          recipient,
-          templateType,
-          html,
-          smsText: SMS
-        });
-      }
-    } else {
-      console.log('\n--- [SIMULATED ELECTRONIC DISPATCH] ---');
-      console.log(`To: ${recipient}`);
-      console.log(`Subject: ${subject}`);
-      console.log(`SMS: ${SMS}`);
-      console.log('----------------------------------------\n');
-    }
-
-    res.json({
-      success: true,
-      sentRealEmail,
-      recipient,
-      templateType,
-      html,
-      smsText: SMS
-    });
-  } catch (err) {
-    console.error('Test email sending failure:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Internal Server Error' });
+    console.error('[confirm-booking]', err);
+    res.status(500).json({ error: 'Could not send the confirmation email' });
   }
 });
 
