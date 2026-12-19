@@ -54,6 +54,7 @@ export interface Mechanic {
   id: string;
   name: string;
   logo: string;
+  bio?: string;
   bannerImage?: string;
   suburb: string;
   address?: string;

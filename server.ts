@@ -9,7 +9,9 @@ import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { importRoutes } from './src/server/importRoutes.js';
-import { widgetRoutes } from './src/server/widgetRoutes.js';
+import { every } from './src/server/shared.js';
+import { mergeImported } from './src/lib/migration/merge.js';
+import { phone as nzPhone } from './src/lib/migration/normalise.js';
 import { serviceInsight, serviceDateMs, type ServiceInsight } from './src/lib/serviceStatus.js';
 import { statementRoutes, accountPosition } from './src/server/statementRoutes.js';
 import { awaitingPayment } from './src/lib/bookingState.js';
@@ -756,13 +758,13 @@ app.get('/api/mechanic/public/:id', async (req, res) => {
     let data: any;
     const first = await supabase
       .from('profiles')
-      .select('id, name, address, phone, bio, banner_image, labour_rate, technicians, parts_lead_days, rating, review_count, latitude, longitude, offers_ppi, wof_disabled, service_areas, diagnostic_tools, certifications')
+      .select('id, name, address, phone, bio, banner_image, profile_photo_url, labour_rate, technicians, parts_lead_days, rating, review_count, latitude, longitude, offers_ppi, wof_disabled, service_areas, diagnostic_tools, certifications')
       .eq('role', 'mechanic')
       .eq('subscription_active', true)
       .eq('id', id)
       .maybeSingle();
     data = first.data;
-    if (first.error && /wof_disabled/.test(first.error.message || '')) {
+    if (first.error && /wof_disabled|profile_photo_url/.test(first.error.message || '')) {
       const second = await supabase
         .from('profiles')
         .select('id, name, address, phone, bio, banner_image, labour_rate, technicians, parts_lead_days, rating, review_count, latitude, longitude, offers_ppi, service_areas, diagnostic_tools, certifications')
@@ -1658,6 +1660,11 @@ app.get('/api/mechanic/customers', async (req, res) => {
       if (hit) { hit.account = a; hit.regos = [...new Set([...(hit.regos || []), ...(a.regos || [])])]; }
       else list.unshift({ name: a.name || a.company || '', email: a.email || '', phone: a.phone || '', regos: a.regos || [], lastSeen: a.created_at, account: a });
     }
+    // Customers and cars brought across from another system. None before migration 088.
+    const imported = (table: string, columns: string) => every(() => supabase.from(table).select(columns).eq('workshop_id', mechanicId).order('id'))
+      .catch(e => { console.warn(`[mechanic/customers] ${table}:`, e.message); return [] as any[]; });
+    mergeImported(list, await imported('workshop_customers', 'id, name, company, email, phone, account_type, source_created_on, created_at'),
+      await imported('workshop_vehicles', 'id, customer_id, rego'));
     res.json({ customers: list, accountsReady: !accountsTableMissing(aErr) });
   } catch (err) {
     console.error('[mechanic/customers]', err);
@@ -1691,6 +1698,15 @@ app.post('/api/mechanic/update-customer', async (req, res) => {
     if (text(oldPhone)) results.push(await mine().eq('customer_phone', text(oldPhone)));
     const regoList: string[] = Array.isArray(regos) ? regos.map((r: string) => String(r).toUpperCase().trim()).filter(Boolean) : [];
     if (!text(oldEmail) && !text(oldPhone) && text(oldName) && regoList.length) results.push(await mine().eq('customer_name', text(oldName)).in('vehicle_rego', regoList));
+    // Someone brought across by an import: their own record changes too, within this workshop only.
+    const importedId = text(req.body.importedId);
+    if (/^[0-9a-f-]{36}$/i.test(importedId)) {
+      const patch: Record<string, any> = {};
+      if (text(name)) patch.name = text(name);
+      if (text(email)) patch.email = text(email).toLowerCase();
+      if (text(phone)) patch.phone = nzPhone(phone) || text(phone);
+      results.push(await supabase.from('workshop_customers').update(patch).eq('workshop_id', (req as any).mechanicId).eq('id', importedId));
+    }
     const failed = results.find(r => r.error);
     if (failed) throw new Error(failed.error.message);
 
@@ -5269,8 +5285,8 @@ const emailWeeklyPayoutReport = payoutRoutes(app, {
   },
 });
 
-// MechanicDesk import and the embeddable booking widget
-const importAndWidgetDeps = {
+// MechanicDesk import
+const importDeps = {
   getSupabaseAdmin,
   sendEmail: async (to: string, subject: string, title: string, paragraphs: string[]) => {
     const transporter = getMailTransporter();
@@ -5278,8 +5294,7 @@ const importAndWidgetDeps = {
     await transporter.sendMail({ from: MAIL_FROM(), to, subject, html: emailWrap(`<tr><td style="padding:36px 32px;">${emailTitle(title)}${paragraphs.map(p => emailPara(p)).join('')}</td></tr>`) });
   },
 };
-const importHousekeeping = importRoutes(app, importAndWidgetDeps);
-widgetRoutes(app, importAndWidgetDeps);
+const importHousekeeping = importRoutes(app, importDeps);
 
 // POST /api/admin/set-subscription — suspend/reactivate a mechanic
 app.post('/api/admin/set-subscription', async (req, res) => {

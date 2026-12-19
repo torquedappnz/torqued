@@ -1,4 +1,6 @@
-# MechanicDesk import and booking widget
+# MechanicDesk import
+
+The booking widget first built alongside this was removed: workshops already have the Public Booking Link (Settings). Migration 088 still creates its tables, which are unused.
 
 ## Before this goes live
 
@@ -7,7 +9,6 @@
 3. Get one real MechanicDesk export (a friendly workshop, or a trial account with dummy data). The column names in `src/lib/migration/sources/mechanicdesk/defaultMaps.ts` are **guesses**. Until then workshops may have to match columns by hand.
 4. Add the clause below to the Mechanic Platform Agreement (not done: it changes what workshops sign).
 5. Say in the Privacy Policy where data is stored. The Supabase project is in **Tokyo (ap-northeast-1)**.
-6. Optional: set `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` in Vercel for the bot check on bookings.
 
 ## Draft agreement clause (for review)
 
@@ -21,21 +22,14 @@
 | Columns on shared `customers`, `vehicles`, `jobs`… | New private `workshop_*` tables | `vehicles` is one public table shared by everyone; `customers`/`jobs` don't exist. Stock goes into the existing `mechanic_parts`. |
 | papaparse, SheetJS | Small readers on `fflate` | No new downloads. Old `.xls` isn't read; CSV, `.xlsx` and zip are. |
 | Background job | One request that can resume | Large imports continue in further calls, so the page must stay open. |
-| Separate Vite app at `book.torqued.co.nz` | Server-rendered page at `torqued.site/book/NAME` | `torqued.co.nz` isn't registered; a plain page loads faster and can set its own framing rules. |
 | Match customers by email, then phone | Also requires the names to agree | Families and small firms share numbers. Differences are listed as warnings. |
 
 ## Not built
 
-- **Stripe Connect, deposits, card / Afterpay / Klarna, pay links, refunds, webhooks.** Connect needs setting up in the Stripe dashboard and changes how money moves (today Torqued collects and pays workshops weekly). The eligibility rules are in `src/lib/payments.ts`; the widget only offers “pay at the workshop”.
-- Returning-customer prefill by one-time code; SMS confirmations (no SMS provider); monthly statements; CarJam lookup.
-- Removing the “Powered by Torqued” badge on Max.
+- CarJam lookup.
 - Screenshots in the export instructions.
-- Imported customers don't appear in the Customers tab or the new-quote search; they're under **Import data → Imported records**, with a New booking button.
-
-## When the workshop-bays branch merges
-
-Widget bookings must go through the shared bay check (`src/lib/bays.ts` / `dropoffProblem`). Today they respect opening hours, shutdowns and public holidays, but **not how many cars are already booked**.
+- Job types are imported but not shown anywhere yet.
 
 ## Testing
 
-`npm test` runs the parser, payment-rule and availability tests on **made-up** files in `fixtures/`.
+`npm test` runs the parser tests on **made-up** files in `fixtures/`.

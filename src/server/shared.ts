@@ -1,4 +1,4 @@
-// Small helpers shared by the import and widget routes.
+// Small helpers for the import routes.
 import type express from 'express';
 
 export class Refused extends Error { constructor(public status: number, message: string) { super(message); } }

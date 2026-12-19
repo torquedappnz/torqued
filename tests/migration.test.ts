@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { mergeImported } from '../src/lib/migration/merge.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { zipSync, strToU8 } from 'fflate';
@@ -97,4 +98,18 @@ test('a job and its invoice reach the same car and owner', () => {
   const car = rec(plan, 'vehicles', d => d.rego === 'DEMO01');
   assert.equal(rec(plan, 'jobs', d => d.number === 'J100').links.vehicle, car.key);
   assert.equal(rec(plan, 'invoices', d => d.number === 'INV1').links.customer, car.links.customer);
+});
+
+test('imported people join the customer list once', () => {
+  const list: any[] = [{ name: 'Alex Sample', email: 'alex@example.test', phone: '021 000 0001', regos: ['DEMO01'] }];
+  mergeImported(list, [
+    { id: 'a', name: 'Alex Sample', email: 'alex@example.test', phone: '+64210000001', account_type: 'individual' },
+    { id: 'b', name: 'Priya Example', company: 'Example Couriers Ltd', phone: '+64210000002', account_type: 'business' },
+    { id: 'c', name: 'Sam Other', phone: '+64210000001', account_type: 'individual' },
+  ], [{ customer_id: 'a', rego: 'DEMO02' }, { customer_id: 'b', rego: 'DEMO03' }, { customer_id: null, rego: 'LOOSE1' }]);
+  assert.deepEqual(list.map(c => c.name), ['Alex Sample', 'Priya Example', 'Sam Other'], 'a shared phone with another name is another person');
+  assert.deepEqual(list[0].regos, ['DEMO01', 'DEMO02']);
+  assert.equal(list[0].importedId, 'a');
+  assert.equal(list[1].phone, '0210000002');
+  assert.equal(list[1].business, true);
 });
