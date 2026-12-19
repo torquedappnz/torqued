@@ -16,18 +16,6 @@ const nzNow = () => {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Pacific/Auckland', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(x => [x.type, x.value]));
   return `${p.year}-${p.month}-${p.day}`;
 };
-/** A wall-clock time in New Zealand as an instant (handles daylight saving). */
-export function nzInstant(date: string, time: string): string {
-  const guess = Date.parse(`${date}T${time}:00Z`);
-  const shown = (t: number) => {
-    const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Pacific/Auckland', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(t)).map(x => [x.type, x.value]));
-    return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:00Z`);
-  };
-  let t = guess - (shown(guess) - guess);
-  t -= shown(t) - guess;
-  return new Date(t).toISOString();
-}
-
 export function availableDays(today: string, hours: { day_of_week: number; start_time: string; end_time: string }[], closed: { start_date: string; end_date: string }[]) {
   const minutes = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
   const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
@@ -125,16 +113,18 @@ export function widgetRoutes(app: express.Express, { getSupabaseAdmin, sendEmail
         body: new URLSearchParams({ secret: process.env.TURNSTILE_SECRET_KEY, response: String(b.turnstile || ''), remoteip: ip }) }).then(r => r.json() as Promise<any>);
       if (!check.success) throw new Refused(400, 'Please complete the “I’m human” check.');
     }
-    const rego = n.rego(b.rego), name = n.clean(b.name, 80), phone = n.phone(b.phone);
+    // What a visitor types ends up in emails and screens all over the app: no markup, no links.
+    const typed = (v: unknown, max: number) => n.clean(String(v ?? '').replace(/[<>]/g, '').replace(/(https?:\/\/|www\.)\S*/gi, ''), max);
+    const rego = n.rego(b.rego), name = typed(b.name, 80), phone = n.phone(b.phone);
     const email = b.email ? n.email(b.email) : null;
     if (!rego || !n.validNzRego(rego)) throw new Refused(400, 'Enter your number plate.');
     if (!name || !phone) throw new Refused(400, 'Enter your name and a mobile number.');
     if (b.email && !email) throw new Refused(400, 'That email doesn’t look right.');
-    const make = n.clean(b.make, 40), model = n.clean(b.model, 40), year = n.whole(b.year, 2100);
+    const make = typed(b.make, 40), model = typed(b.model, 40), year = n.whole(b.year, 2100);
     if (!make || !model) throw new Refused(400, 'Enter your car’s make and model.');
     const offered = await servicesFor(s);
     const picked = offered.filter(x => Array.isArray(b.services) && b.services.includes(x.id));
-    const notes = n.clean(b.notes, 600);
+    const notes = typed(b.notes, 600);
     if (offered.length ? !picked.length : !notes) throw new Refused(400, offered.length ? 'Choose at least one service.' : 'Tell us what you need.');
     const day = (await daysFor(s.workshop_id)).find(d => d.date === b.date);
     if (!day?.times.includes(b.time)) return res.status(409).json({ error: 'That time is no longer available. Please choose another.', gone: true });
@@ -151,12 +141,12 @@ export function widgetRoutes(app: express.Express, { getSupabaseAdmin, sendEmail
     const priced = picked.length > 0 && picked.every(x => x.price_cents != null);
     const total = priced ? picked.reduce((t, x) => t + Number(x.price_cents), 0) / 100 : 0;
     const id = 'W' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
-    const reference = b.business ? n.clean(b.reference, 60) : null;
+    const reference = b.business ? typed(b.reference, 60) : null;
     const work = picked.map(x => x.name).join(', ');
     must(await db().from('bookings').insert({
       id, mechanic_id: s.workshop_id, vehicle_rego: rego, customer_name: name, customer_phone: phone, email,
       service_ids: [], status: 'accepted', payment_status: 'pending', is_cold_quote: true,
-      date: nzInstant(b.date, b.time), total_price: total,
+      date: `${b.date}T${b.time}`, total_price: total,
       description: [work, reference && `Ref: ${reference}`, notes].filter(Boolean).join(' — '),
       quote_items: { meta: { channel: 'website', createdAt: new Date().toISOString(), scheduledAt: new Date().toISOString(), bookedBy: 'customer',
         paymentTerms: { require: 'on_collection', depositAmount: 0 }, widget: { services: picked.map(x => ({ id: x.id, name: x.name, priceCents: x.price_cents })), business: !!b.business, reference } } },
@@ -166,9 +156,11 @@ export function widgetRoutes(app: express.Express, { getSupabaseAdmin, sendEmail
     const lines = [`<strong>${esc(rego)}</strong> · ${esc(when)}`, esc(work || notes), priced && s.show_prices ? `Price: $${total.toFixed(2)} incl. GST, payable at the workshop.` : 'Payment is at the workshop.'];
     const mail = (to: string, subject: string, title: string, paragraphs: string[]) => sendEmail(to, subject, title, paragraphs).catch(e => console.warn('[widget email]', e.message));
     // Anyone can type any email address here, so this message carries nothing the visitor wrote.
-    if (email) await mail(email, `Your booking with ${s.display_name}`, 'You’re booked in', [`Your booking with ${esc(s.display_name)} is in.`, lines[0], esc(work || 'The workshop has your request.'), lines[2], 'Need to change it, or didn’t book this? Contact the workshop directly.']);
+    if (email) await mail(email, `Your booking with ${s.display_name}`, 'You’re booked in', [`Your booking with ${esc(s.display_name)} is in.`, lines[0], esc(work || 'The workshop has your request.'), lines[2],
+      `<a href="https://torqued.site/customer?quote=${encodeURIComponent(id)}&manage=reschedule" style="display:inline-block;background:#d61500;color:#ffffff;font-weight:900;text-transform:uppercase;font-size:12px;letter-spacing:1px;text-decoration:none;padding:13px 26px;border-radius:12px;">Reschedule</a>`,
+      'Didn’t book this? Contact the workshop directly.']);
     if (w.email) await mail(w.email, `New website booking: ${rego}, ${when}`, 'New booking from your website', [`${esc(name)} · ${esc(phone)}${email ? ` · ${esc(email)}` : ''}${reference ? ` · Ref ${esc(reference)}` : ''}`, ...lines, 'It’s in your Torqued diary.']);
-    res.json({ success: true, reference: id, message: `${when} at ${s.display_name}.${email ? ' A confirmation is on its way to your email.' : ''}` });
+    res.json({ success: true, message: `${when} at ${s.display_name}.${email ? ' A confirmation is on its way to your email.' : ''}` });
   }));
 
   // ── The workshop's settings (behind the /api/mechanic guard) ──

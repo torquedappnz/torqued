@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bnplOptions, widgetSubheadline } from '../src/lib/payments.js';
 import { cleanDomain, contrast, slugify, textOn, validSlug } from '../src/lib/widget.js';
-import { availableDays, nzInstant } from '../src/server/widgetRoutes.js';
+import { availableDays } from '../src/server/widgetRoutes.js';
 
 const both = ['afterpay_clearpay', 'klarna'] as const;
 
@@ -40,9 +40,4 @@ test('free days skip weekends, public holidays and shutdowns', () => {
   const hours = availableDays('2026-12-01', [{ day_of_week: 5, start_time: '09:00:00', end_time: '12:00:00' }], []);
   assert.equal(hours[0].date, '2026-12-05');
   assert.deepEqual(hours[0].times, ['09:00', '09:30', '10:00', '10:30', '11:00']);
-});
-
-test('New Zealand wall-clock times, summer and winter', () => {
-  assert.equal(nzInstant('2026-12-21', '08:00'), '2026-12-20T19:00:00.000Z');
-  assert.equal(nzInstant('2026-07-01', '08:00'), '2026-06-30T20:00:00.000Z');
 });
