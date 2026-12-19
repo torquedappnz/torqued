@@ -13,6 +13,7 @@ function pathToView(path: string): View | null {
   if (path.startsWith('/customer')) return 'customer';
   if (path.startsWith('/demo')) return 'mechanic-demo';
   if (path.startsWith('/mechanic')) return 'mechanic';
+  if (path === '/onboarding/migrate' || path.startsWith('/settings/')) return 'mechanic';
   if (path.startsWith('/admin')) return 'admin';
   if (path.startsWith('/privacy-policy')) return 'privacy-policy';
   if (path === '/' || path === '') return 'landing';

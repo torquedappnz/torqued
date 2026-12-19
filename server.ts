@@ -8,6 +8,8 @@ import crypto from 'crypto';
 import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
+import { importRoutes } from './src/server/importRoutes.js';
+import { widgetRoutes } from './src/server/widgetRoutes.js';
 import { serviceInsight, serviceDateMs, type ServiceInsight } from './src/lib/serviceStatus.js';
 import { statementRoutes, accountPosition } from './src/server/statementRoutes.js';
 import { awaitingPayment } from './src/lib/bookingState.js';
@@ -1107,7 +1109,8 @@ app.get('/api/cron/abandoned-bookings', async (req, res) => {
       return res.status(401).json({ error: 'Unauthorized' });
     await sendMonthlyStatements().catch(e => console.error('[cron/statements]', e.message));
     const swept = await sweepAbandonedDrafts();
-    res.json({ ...swept, payoutReport: await emailWeeklyPayoutReport() });
+    const imports = await importHousekeeping().catch(e => ({ error: e.message }));
+    res.json({ ...swept, payoutReport: await emailWeeklyPayoutReport(), imports });
   } catch (err) {
     console.error('[cron/abandoned-bookings]', err);
     res.status(500).json({ error: 'Cron failed' });
@@ -5265,6 +5268,18 @@ const emailWeeklyPayoutReport = payoutRoutes(app, {
     await transporter.sendMail({ from: MAIL_FROM(), to, subject, html });
   },
 });
+
+// MechanicDesk import and the embeddable booking widget
+const importAndWidgetDeps = {
+  getSupabaseAdmin,
+  sendEmail: async (to: string, subject: string, title: string, paragraphs: string[]) => {
+    const transporter = getMailTransporter();
+    if (!transporter) throw new Error('Email not configured');
+    await transporter.sendMail({ from: MAIL_FROM(), to, subject, html: emailWrap(`<tr><td style="padding:36px 32px;">${emailTitle(title)}${paragraphs.map(p => emailPara(p)).join('')}</td></tr>`) });
+  },
+};
+const importHousekeeping = importRoutes(app, importAndWidgetDeps);
+widgetRoutes(app, importAndWidgetDeps);
 
 // POST /api/admin/set-subscription — suspend/reactivate a mechanic
 app.post('/api/admin/set-subscription', async (req, res) => {

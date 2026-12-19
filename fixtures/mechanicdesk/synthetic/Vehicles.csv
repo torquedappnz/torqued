@@ -1,0 +1,5 @@
+Vehicle ID,Registration,Make,Model,Year,VIN,Odometer,Customer ID
+10,demo 01,Mazda,Demio,2015,JM0TEST0000000001,"98,200",1
+11,DEMO02,Toyota,Hilux,2019,,141000,2
+12,DEMO03,Honda,Fit,2012,,,99
+13,NOTAREGO99,Ford,Ranger,2020,,,2
