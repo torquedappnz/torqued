@@ -17,6 +17,8 @@ export interface Statement {
   outstanding: { ref: string; rego: string | null; chargedOn: string; due: string | null; remaining: number }[];
 }
 export interface Terms { payment_terms?: string | null; due_date?: string | null; }
+/** Money held on the account that isn't against a particular job. */
+export interface Credit { date: string; amount: number; method: string; }
 
 const pad = (n: number) => String(n).padStart(2, '0');
 const ymd = (y: number, m: number, d: number) => `${y}-${pad(m)}-${pad(d)}`;
@@ -37,7 +39,7 @@ export function dueFor(terms: Terms, chargedOn: string): string | null {
   return twentiethAfter(chargedOn);
 }
 
-export function buildStatement(charges: Charge[], terms: Terms, period: string, today: string): Statement {
+export function buildStatement(charges: Charge[], terms: Terms, period: string, today: string, credits: Credit[] = []): Statement {
   const start = `${period}-01`;
   const running = period >= monthOf(today);                 // this month, still going
   const end = running ? today : lastDay(period);
@@ -47,7 +49,15 @@ export function buildStatement(charges: Charge[], terms: Terms, period: string, 
   const entries: { date: string; ref: string; description: string; charge: number; payment: number }[] = [];
   const outstanding: Statement['outstanding'] = [];
   let opening = 0, overdue = 0;
-  for (const c of charges) {
+  let unused = 0;                                           // credit not yet set against an invoice
+  for (const c of credits) {
+    if (c.date > end) continue;
+    const amount = cents(c.amount);
+    unused += amount;
+    if (c.date < start) opening -= amount;
+    else entries.push({ date: c.date, ref: 'CREDIT', description: `Credit received (${c.method.replace(/_/g, ' ')})`, charge: 0, payment: amount });
+  }
+  for (const c of [...charges].sort((a, b) => a.chargedOn.localeCompare(b.chargedOn))) {   // credit goes to the oldest first
     if (c.chargedOn > end) continue;                        // not billed yet (deposits wait for the job)
     const amount = cents(c.amount);
     const payments = c.payments.filter(p => p.date <= end);
@@ -58,7 +68,9 @@ export function buildStatement(charges: Charge[], terms: Terms, period: string, 
     for (const p of payments) {
       if (p.date >= start || c.chargedOn >= start) entries.push({ date: p.date, ref: c.ref, description: `Payment received (${p.method.replace(/_/g, ' ')})`, charge: 0, payment: cents(p.amount) });
     }
-    const remaining = amount - paidAll;
+    const fromCredit = Math.min(unused, Math.max(0, amount - paidAll));
+    unused -= fromCredit;
+    const remaining = amount - paidAll - fromCredit;
     if (remaining > 0) {
       outstanding.push({ ref: c.ref, rego: c.rego, chargedOn: c.chargedOn, due: c.due, remaining: remaining / 100 });
       if (c.due && c.due < issued) overdue += remaining;

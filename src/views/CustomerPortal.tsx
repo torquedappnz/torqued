@@ -13,6 +13,7 @@ import { useTheme } from '../context/ThemeContext';
 
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../lib/supabase';
+import { awaitingPayment } from '../lib/bookingState';
 import { customerFetch, CUSTOMER_SESSION_KEY, CUSTOMER_AUTH_EXPIRED_EVENT } from '../lib/customerFetch';
 import { ConcernAdvisor, concernForWorkshop, parseFaultCodes } from '../components/ConcernAdvisor';
 import { cityFromCoords, cityFromText } from '../lib/nzCities';
@@ -1493,6 +1494,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           quotedPrice: r.quoted_price != null ? parseFloat(r.quoted_price) : undefined,
           quoteNote: r.quote_note || undefined,
           quoteItems: r.quote_items || undefined,
+          // Made online and not paid yet: the workshop doesn't have it, so it isn't booked.
+          unbooked: awaitingPayment(r),
           depositPaid: r.deposit_paid ?? undefined,
           description: r.description || undefined, customerName: r.customer_name || undefined,
           email: r.email || undefined, phone: r.phone || undefined,
@@ -2899,7 +2902,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     try {
       const sp = new URLSearchParams(window.location.search);
       const id = sp.get('manage_booking');
-      return id ? { id, action: sp.get('action') === 'cancel' ? 'cancel' : 'reschedule' } : null;
+      const action = sp.get('action');
+      return id ? { id, action: action === 'cancel' || action === 'pay' ? action : 'reschedule' } : null;
     } catch { return null; }
   });
   const manageHandled = useRef(false);
@@ -2915,6 +2919,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       setJobsView('active');
       if (r && vehicle?.rego?.toUpperCase() !== r) await loadVehicleByRego(r);
       if (manageLink.action === 'cancel') cancelJob(job);
+      else if (manageLink.action === 'pay') { if ((job as any).unbooked) openRepairAccept(job, job.totalPrice); }
       else { setReschedJob(job.id); setReschedDate((job.date || '').slice(0, 10)); loadJobDetail(job); }
       setTimeout(() => document.getElementById(`job-${job.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 500);
     })();
@@ -6651,7 +6656,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           const quoteTitle = isEVQuote ? (rawDesc || summariseQuote(qi, false)) : summariseQuote(qi, isDiag);
                           const isPaid = job.paymentStatus === 'confirmed';
                           const isCompleted = job.status === 'completed';
-                          const subLine = isCompleted ? null : isPaid ? '✓ Booked, scheduled & paid'
+                          const subLine = isCompleted || (job as any).unbooked ? null : isPaid ? '✓ Booked, scheduled & paid'
                             : isEVQuote ? '✓ Quote ready — no inspection fee'
                             : isDiag ? '✓ Diagnostic inspection complete'
                             : '✓ Your quote is ready';
@@ -6728,7 +6733,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           (job.description || '').startsWith('[EV Quote Request]') ? "bg-amber-500/10 text-amber-400" :
                           "bg-torqued-red/10 text-torqued-red"
                         )}>
-                          {job.paymentStatus === 'confirmed' ? 'Confirmed' :
+                          {(job as any).unbooked ? 'Not booked yet' :
+                           job.paymentStatus === 'confirmed' ? 'Confirmed' :
                            job.paymentStatus === 'awaiting_approval' ? 'Pending Approval' :
                            job.paymentStatus === 'partially_paid' ? 'Partially Paid' :
                            (job.description || '').startsWith('[EV Quote Request]') ? 'Quote Requested' :
@@ -6739,7 +6745,14 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     )}
                   </div>
 
-                  {(() => {
+                  {(job as any).unbooked && (
+                    <div className="p-4 bg-torqued-red/5 border border-torqued-red/20 rounded-2xl space-y-3">
+                      <p className="text-xs text-foreground leading-relaxed"><span className="font-bold">This isn't booked yet.</span> The workshop only receives it once it's paid.</p>
+                      <Button fullWidth className="bg-torqued-red text-white" onClick={() => openRepairAccept(job, job.totalPrice)}>Pay ${job.totalPrice.toFixed(2)} to book</Button>
+                    </div>
+                  )}
+
+                  {!(job as any).unbooked && (() => {
                     const isDiag = job.serviceIds.includes('diag_inspection');
                     const qi = (job as any).quoteItems || jobDetail[job.id]?.quoteItems;
                     const hasQuote = !!qi;
@@ -6803,7 +6816,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   {(() => {
                     const isDiag = job.serviceIds.includes('diag_inspection');
                     const isEVQuotePending = (job.description || '').startsWith('[EV Quote Request]') && job.status !== 'completed';
-                    if (isEVQuotePending) return null;
+                    if (isEVQuotePending || (job as any).unbooked) return null;
                     const hasQuote = !!jobDetail[job.id]?.quoteItems;
                     const progress = job.status === 'completed' ? '100%'
                       : job.status === 'in_progress' ? '50%'
@@ -6882,7 +6895,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         {isDiag && (
                           <p className="text-[10px] text-muted italic pt-1">$99 diagnostic inspection fee already paid — not included above.</p>
                         )}
-                        {!['confirmed'].includes(job.paymentStatus) && !['completed', 'cancelled'].includes(job.status) && (
+                        {!(job as any).unbooked && !['confirmed'].includes(job.paymentStatus) && !['completed', 'cancelled'].includes(job.status) && (
                           <Button fullWidth className="bg-torqued-red text-white mt-2" onClick={() => {
                             const amount = d?.total || (job as any).quotedPrice || job.totalPrice;
                             if (!amount) return;

@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
+import { AccountPanel } from '../components/AccountPanel';
 import { PLANS, LAUNCH_OFFER, planById, PlanTier } from '../plans';
 import { motion, AnimatePresence } from 'motion/react';
 import { ChevronDown,
@@ -1445,7 +1446,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   // Editing a customer's contact details from the Customers tab
   const [editCustomer, setEditCustomer] = useState<any | null>(null);
   const CUST_BLANK = { name: '', email: '', phone: '', type: 'individual' as 'individual' | 'business', legalName: '', company: '', nzbn: '', address: '',
-    hasAccount: false, terms: 'cash', dueDate: '', creditLimit: '', manualTerms: '', autoEmail: true };
+    hasAccount: false, terms: 'cash', dueDate: '', creditLimit: '', manualTerms: '', autoEmail: true, autoStatement: true };
   const [editCustForm, setEditCustForm] = useState(CUST_BLANK);
   const [accountsReady, setAccountsReady] = useState(true);
   const reloadCustomers = () => {
@@ -1464,6 +1465,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       legalName: a?.legal_name || '', company: a?.company || '', nzbn: a?.nzbn || '', address: a?.bill_to_address || '',
       hasAccount: !!a || !!c.isNew, terms: a?.payment_terms || 'cash', dueDate: a?.due_date || '',
       creditLimit: a?.credit_limit != null ? String(a.credit_limit) : '', manualTerms: a?.manual_terms || '', autoEmail: a ? a.auto_email_invoice !== false : true,
+      autoStatement: a ? a.auto_statement !== false : true,
     });
   };
   const saveEditCustomer = async () => {
@@ -1476,6 +1478,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           id: editCustomer.account?.id, customerType: f.type, legalName: f.legalName, company: f.company, nzbn: f.nzbn,
           name: f.name, email: f.email, phone: f.phone, billToAddress: f.address,
           paymentTerms: f.terms, dueDate: f.dueDate || null, creditLimit: f.creditLimit, manualTerms: f.manualTerms, autoEmailInvoice: f.autoEmail,
+          autoStatement: f.type === 'business' ? f.autoStatement : undefined,
           regos: editCustomer.regos || [],
         } });
       }
@@ -4409,7 +4412,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <p className={UI_LABEL}>Type</p>
                 <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Customer type">
                   {([['individual', 'Individual'], ['business', 'Business']] as const).map(([v, l]) => (
-                    <button key={v} type="button" role="radio" aria-checked={f.type === v} onClick={() => set({ type: v, hasAccount: v === 'business' ? true : f.hasAccount })}
+                    <button key={v} type="button" role="radio" aria-checked={f.type === v} onClick={() => set({ type: v, hasAccount: v === 'business' ? true : f.hasAccount, ...(v === 'business' && f.terms === 'cash' && !editCustomer?.account ? { terms: 'month_20th' } : {}) })}
                       className={cn('h-11 rounded-xl border text-sm font-semibold transition-colors', f.type === v ? 'border-torqued-red bg-torqued-red/5 text-foreground' : 'border-border text-muted hover:text-foreground')}>{l}</button>
                   ))}
                 </div>
@@ -4457,6 +4460,10 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     <input type="checkbox" checked={f.autoEmail} onChange={e => set({ autoEmail: e.target.checked })} className="mt-0.5 w-4 h-4 accent-[#FF1800] shrink-0" />
                     <span>Email the tax invoice (PDF) automatically<span className="block text-xs text-muted">Sent when you check the job out. You can always send or download it from the job.</span></span>
                   </label>
+                  {f.type === 'business' && <label className="flex items-start gap-3 text-sm cursor-pointer">
+                    <input type="checkbox" checked={f.autoStatement} onChange={e => set({ autoStatement: e.target.checked })} className="mt-0.5 w-4 h-4 accent-[#FF1800] shrink-0" />
+                    <span>Email a statement on the 1st of each month<span className="block text-xs text-muted">Covers the month before, payable by the 20th unless you set a date or it’s a claim.</span></span>
+                  </label>}
                 </div>
               )}
               <div className="flex gap-3">
@@ -6371,21 +6378,12 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
       {/* Customer profile — transaction history, deposits & credit */}
       {custPanel && (() => {
-        const c = custPanel;
+        const same = (x: any) => (!!custPanel.email && String(x.email || '').toLowerCase() === String(custPanel.email).toLowerCase()) || (!!custPanel.phone && x.phone === custPanel.phone);
+        const c = custPanel.account ? custPanel : { ...custPanel, account: customers.find(x => x.account && same(x))?.account };
         const rows = rowsForCustomer(c).sort((x: any, y: any) => new Date(y.created_at || 0).getTime() - new Date(x.created_at || 0).getTime());
         const tx = transactionsFor(rows);
         const paidTotal = tx.filter((t: any) => !t.voided).reduce((t2: number, x: any) => t2 + (Number(x.amount) || 0), 0);
         const owing = rows.filter(isJobRow).reduce((t: number, r: any) => t + paySummary(r).balance, 0);
-        const held = rows.filter((r: any) => r.is_cold_quote && !isJobRow(r)).reduce((t: number, r: any) => t + paySummary(r).paid, 0);
-        // Credit sits against a phone/walk-in quote or job that still has something to pay (or no price yet).
-        const creditable = rows.filter((r: any) => {
-          if (!r.is_cold_quote || ['cancelled', 'declined'].includes(r.status)) return false;
-          const ps = paySummary(r);
-          return ps.balance > 0 || !(ps.total > 0);
-        });
-        const stat = (label: string, val: string, cls = 'text-foreground') => (
-          <div className="rounded-2xl border border-border bg-card p-4"><p className="text-xs font-semibold uppercase tracking-wide text-muted">{label}</p><p className={cn('text-2xl font-bold mt-1 tabular-nums', cls)}>{val}</p></div>
-        );
         return (
           <div className="fixed inset-0 z-[150] flex bg-black/70 backdrop-blur-sm p-0 sm:p-4 lg:p-8" onClick={() => setCustPanel(null)}>
             <div role="dialog" aria-modal="true" aria-label="Customer transactions" onClick={e => e.stopPropagation()}
@@ -6397,17 +6395,12 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 </div>
                 <div className="flex gap-2 shrink-0 flex-wrap justify-end">
                   <Button size="sm" variant="outline" className="border-border text-foreground" onClick={() => { setCustPanel(null); setColdForm({ customerName: c.name || '', email: c.email || '', phone: c.phone || '', rego: c.regos?.[0] || '', make: '', model: '', description: '', date: '', channel: 'phone' }); setShowColdQuote(true); }}>New quote</Button>
-                  <Button size="sm" className="bg-torqued-red text-white" disabled={creditable.length === 0} title={creditable.length === 0 ? 'Create a quote first — credit is held against a quote or job' : undefined}
-                    onClick={() => openPayModal(creditable[0], 'credit', creditable.map((r: any) => r.id))}>Add credit / deposit</Button>
                   <button onClick={() => setCustPanel(null)} aria-label="Close" className="w-9 h-9 rounded-xl hover:bg-card flex items-center justify-center text-muted hover:text-foreground"><X size={20} /></button>
                 </div>
               </div>
               <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-6">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {stat('Paid to date', formatCurrency(paidTotal), 'text-emerald-600')}
-                  {stat('Owing on jobs', formatCurrency(owing), owing > 0 ? 'text-torqued-red' : 'text-foreground')}
-                  {stat('Deposits held on open quotes', formatCurrency(held))}
-                </div>
+                <div key={c.account?.id || c.email || c.phone || c.name}><AccountPanel customer={c} jobs={{ paid: paidTotal, owing }}
+                  onAccount={account => { setCustPanel({ ...c, account }); reloadCustomers(); }} /></div>
                 <section className="space-y-2">
                   <h4 className={UI_HEAD}>Quotes & jobs</h4>
                   {rows.length === 0 && <p className="text-sm text-muted">No quotes or jobs yet.</p>}

@@ -72,3 +72,16 @@ test('which jobs a business account owes for', () => {
   assert.equal(got[0].amount, 60);
   assert.deepEqual(got[0].payments.map(p => p.amount), [10]);
 });
+
+test('credit on the account pays the oldest invoices first and can leave it in credit', () => {
+  const s = buildStatement(jobs, terms, '2026-12', '2027-01-01', [{ date: '2026-12-20', amount: 350, method: 'bank_transfer' }]);
+  assert.equal(s.closing, 450);                                                   // 800 - 350
+  assert.equal(s.overdue, 0, 'the old invoice is covered');
+  assert.deepEqual(s.outstanding.map(o => [o.ref, o.remaining]), [['DEC1', 50], ['DEC2', 400]]);
+  const over = buildStatement(jobs, terms, '2026-12', '2027-01-01', [{ date: '2026-09-01', amount: 1000, method: 'cash' }]);
+  assert.equal(over.opening, -500);
+  assert.equal(over.closing, -200);
+  assert.equal(over.payBy, null);
+  assert.deepEqual(over.outstanding, []);
+  assert.equal(worthSending(over), true);
+});

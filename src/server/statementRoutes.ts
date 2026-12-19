@@ -2,7 +2,7 @@
 // start of each month for the month before.
 import type express from 'express';
 import { jsPDF } from 'jspdf';
-import { addMonths, buildStatement, dueFor, monthOf, worthSending, type Charge, type Statement } from '../lib/statements.js';
+import { addMonths, buildStatement, dueFor, monthOf, worthSending, type Charge, type Credit, type Statement } from '../lib/statements.js';
 
 interface Deps {
   getSupabaseAdmin: () => any;
@@ -31,19 +31,26 @@ async function every(query: () => any): Promise<any[]> {
   }
 }
 
-/** The jobs this account owes for: jobs billed to it, and the business's own phone and walk-in jobs. */
-export function chargesFor(account: any, bookings: any[], summarise: Deps['paymentSummary']): Charge[] {
+/** 'billed' to this account, the account holder's 'own' phone or walk-in job, or null. */
+function relation(account: any, row: any): 'billed' | 'own' | null {
+  if (['cancelled', 'declined'].includes(row.status)) return null;
+  const meta = row.quote_items?.meta || {};
+  if (meta.billTo) return meta.billTo.accountId === account.id ? 'billed' : null;
+  if (!row.is_cold_quote) return null;
   const email = String(account.email || '').toLowerCase().trim();
   const phone = digits(account.phone);
+  return (!!email && String(row.email || '').toLowerCase().trim() === email) || (phone.length >= 7 && digits(row.customer_phone) === phone) ? 'own' : null;
+}
+
+/** The jobs this account owes for: jobs billed to it, and the business's own phone and walk-in jobs. */
+export function chargesFor(account: any, bookings: any[], summarise: Deps['paymentSummary']): Charge[] {
   const out: Charge[] = [];
   for (const row of bookings) {
-    if (['cancelled', 'declined'].includes(row.status)) continue;
     const meta = row.quote_items?.meta || {};
-    const billed = meta.billTo?.accountId === account.id;
-    const own = !meta.billTo && row.is_cold_quote
-      && ((!!email && String(row.email || '').toLowerCase().trim() === email) || (phone.length >= 7 && digits(row.customer_phone) === phone));
-    if (!billed && !own) continue;
+    const kind = relation(account, row);
+    if (!kind) continue;
     if (!meta.invoicedAt && row.status !== 'completed') continue;   // a quote isn't a debt
+    const billed = kind === 'billed';
     const s = summarise(row);
     const amount = billed ? s.accountShare : s.total;
     if (!(amount > 0)) continue;
@@ -56,6 +63,24 @@ export function chargesFor(account: any, bookings: any[], summarise: Deps['payme
       due: meta.invoiceDue || dueFor(account, chargedOn), amount, payments });
   }
   return out;
+}
+
+const creditsFrom = (rows: any[]): Credit[] => rows.filter(r => !r.voided_at)
+  .map(r => ({ date: nzDateOf(String(r.at)), amount: Number(r.amount) || 0, method: String(r.method || 'payment') }));
+
+/** The two figures on the account: money received, and what's owed (below zero = in credit). */
+export function accountPosition(account: any, bookings: any[], credits: any[], summarise: Deps['paymentSummary']) {
+  const cents = (n: number) => Math.round(n * 100);
+  const held = creditsFrom(credits).reduce((t, c) => t + cents(c.amount), 0);
+  let paid = held;
+  for (const row of bookings) {
+    const kind = relation(account, row);
+    if (!kind) continue;
+    // Deposits on open quotes count as money received, though nothing is owed on them yet.
+    paid += summarise(row).payments.filter((p: any) => kind === 'own' || p.payer === 'account').reduce((t: number, p: any) => t + cents(Number(p.amount) || 0), 0);
+  }
+  const owed = chargesFor(account, bookings, summarise).reduce((t, c) => t + cents(c.amount) - c.payments.reduce((x, p) => x + cents(p.amount), 0), 0);
+  return { paid: paid / 100, balance: (owed - held) / 100 };
 }
 
 export function statementPdf(st: Statement, account: any, workshop: any): Buffer {
@@ -133,6 +158,81 @@ export function statementPdf(st: Statement, account: any, workshop: any): Buffer
 export function statementRoutes(app: express.Express, { getSupabaseAdmin, paymentSummary, nzToday, mailer }: Deps) {
   const bookingsOf = (db: any, mechanicId: string) => every(() => db.from('bookings').select('*').eq('mechanic_id', mechanicId).order('id'));
   const workshopOf = async (db: any, id: string) => (await db.from('profiles').select('*').eq('id', id).maybeSingle()).data;
+  // Empty before migration 089, so statements still work without it.
+  const creditRows = async (db: any, accountId: string): Promise<any[]> => (await db.from('account_credits').select('*').eq('account_id', accountId).order('at', { ascending: false })).data ?? [];
+  const ownAccount = async (db: any, id: unknown, mechanicId: unknown) => {
+    const { data } = id ? await db.from('customer_accounts').select('*').eq('id', String(id)).maybeSingle() : { data: null };
+    return data && String(data.mechanic_id) === String(mechanicId) ? data : null;
+  };
+  const position = async (db: any, account: any) => {
+    const credits = await creditRows(db, account.id);
+    return { ...accountPosition(account, await bookingsOf(db, account.mechanic_id), credits, paymentSummary),
+      credits: credits.map(c => ({ id: c.id, amount: Number(c.amount), method: c.method, note: c.note, at: c.at, voided: !!c.voided_at })) };
+  };
+  const NOT_READY = 'Account credit needs a database update first (migration 089).';
+  const METHODS = ['cash', 'eftpos', 'bank_transfer', 'internal', 'other'];
+
+  app.get('/api/mechanic/account-summary', async (req, res) => {
+    try {
+      const db = getSupabaseAdmin();
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const account = await ownAccount(db, req.query.accountId, req.query.mechanicId);
+      if (!account) return res.status(404).json({ error: 'Account not found' });
+      res.json(await position(db, account));
+    } catch (e) {
+      console.error('[account-summary]', (e as Error).message);
+      res.status(500).json({ error: 'Could not load the account' });
+    }
+  });
+
+  // Credit paid onto the account. A customer without an account gets one to hold it.
+  app.post('/api/mechanic/account-credit', async (req, res) => {
+    try {
+      const { mechanicId, accountId, customer, method, note } = req.body || {};
+      const amount = Math.round(Number(req.body?.amount) * 100) / 100;
+      if (!(amount > 0) || amount > 100000) return res.status(400).json({ error: 'Enter an amount greater than $0.' });
+      if (!METHODS.includes(method)) return res.status(400).json({ error: 'Choose how it was paid.' });
+      const db = getSupabaseAdmin();
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const ready = await db.from('account_credits').select('id').limit(1);
+      if (ready.error) return res.status(503).json({ error: NOT_READY });
+      let account = await ownAccount(db, accountId, mechanicId);
+      if (accountId && !account) return res.status(404).json({ error: 'Account not found' });
+      if (!account) {
+        const text = (v: unknown, n: number) => String(v ?? '').trim().slice(0, n) || null;
+        const name = text(customer?.name, 120) || text(customer?.email, 120) || text(customer?.phone, 40);
+        if (!name) return res.status(400).json({ error: 'Add the customer’s name first.' });
+        const made = await db.from('customer_accounts').insert({ mechanic_id: mechanicId, customer_type: 'individual', name,
+          email: text(customer?.email, 200)?.toLowerCase() ?? null, phone: text(customer?.phone, 40),
+          regos: (Array.isArray(customer?.regos) ? customer.regos : []).map((r: unknown) => String(r).toUpperCase().trim()).filter(Boolean).slice(0, 50) }).select('*').single();
+        if (made.error) throw new Error(made.error.message);
+        account = made.data;
+      }
+      const saved = await db.from('account_credits').insert({ mechanic_id: mechanicId, account_id: account.id, amount, method, note: String(note ?? '').trim().slice(0, 300) || null });
+      if (saved.error) throw new Error(saved.error.message);
+      res.json({ account, ...(await position(db, account)) });
+    } catch (e) {
+      console.error('[account-credit]', (e as Error).message);
+      res.status(500).json({ error: 'Could not add the credit' });
+    }
+  });
+
+  app.post('/api/mechanic/account-credit/void', async (req, res) => {
+    try {
+      const { mechanicId, id } = req.body || {};
+      const db = getSupabaseAdmin();
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const found = await db.from('account_credits').update({ voided_at: new Date().toISOString() })
+        .eq('id', String(id)).eq('mechanic_id', String(mechanicId)).is('voided_at', null).select('account_id');
+      if (found.error) return res.status(503).json({ error: NOT_READY });
+      if (!found.data?.length) return res.status(404).json({ error: 'Credit not found' });
+      const account = await ownAccount(db, found.data[0].account_id, mechanicId);
+      res.json(await position(db, account));
+    } catch (e) {
+      console.error('[account-credit/void]', (e as Error).message);
+      res.status(500).json({ error: 'Could not remove the credit' });
+    }
+  });
   const fileName = (account: any, period: string) => `Statement-${String(account.company || account.legal_name || account.name || 'account').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '')}-${period}.pdf`;
 
   async function send(account: any, workshop: any, st: Statement, pdf: Buffer): Promise<{ sentTo: string } | { reason: string }> {
@@ -170,7 +270,7 @@ export function statementRoutes(app: express.Express, { getSupabaseAdmin, paymen
       if (account.customer_type !== 'business') return res.status(400).json({ error: 'Statements are for business accounts.' });
       const today = nzToday();
       const period = /^\d{4}-(0[1-9]|1[0-2])$/.test(req.body.period) && req.body.period <= monthOf(today) ? req.body.period : monthOf(today);
-      const st = buildStatement(chargesFor(account, await bookingsOf(db, account.mechanic_id), paymentSummary), account, period, today);
+      const st = buildStatement(chargesFor(account, await bookingsOf(db, account.mechanic_id), paymentSummary), account, period, today, creditsFrom(await creditRows(db, account.id)));
       const workshop = await workshopOf(db, account.mechanic_id);
       const pdf = statementPdf(st, account, workshop);
       let sent: { sentTo?: string; reason?: string } = {};
@@ -209,7 +309,7 @@ export function statementRoutes(app: express.Express, { getSupabaseAdmin, paymen
         const workshop = shops.get(id);
         if (workshop?.role !== 'mechanic' || !workshop.subscription_active) continue;
         if (!books.has(id)) books.set(id, await bookingsOf(db, id));
-        const st = buildStatement(chargesFor(account, books.get(id)!, paymentSummary), account, period, today);
+        const st = buildStatement(chargesFor(account, books.get(id)!, paymentSummary), account, period, today, creditsFrom(await creditRows(db, account.id)));
         if (!worthSending(st)) continue;
         // Claim the month first, so two runs can't both send it.
         const claim = await db.from('account_statements').insert({ mechanic_id: id, account_id: account.id, period, sent_to: account.email, closing_cents: Math.round(st.closing * 100) });

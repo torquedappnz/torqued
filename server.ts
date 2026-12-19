@@ -10,6 +10,7 @@ import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { serviceInsight, serviceDateMs, type ServiceInsight } from './src/lib/serviceStatus.js';
 import { statementRoutes } from './src/server/statementRoutes.js';
+import { awaitingPayment } from './src/lib/bookingState.js';
 
 dotenv.config();
 
@@ -861,9 +862,10 @@ function newBookingRows(data: any, id: string, set: { customer_id: string | null
 // Record a completed checkout on its booking. Whoever pays, the details already on the
 // booking stay; the checkout only fills in blanks.
 async function markBookingPaid(supabase: any, bookingId: string, session: any): Promise<void> {
-  const { data: row, error: findErr } = await supabase.from('bookings').select('status, email, customer_name, customer_phone').eq('id', bookingId).maybeSingle();
+  const { data: row, error: findErr } = await supabase.from('bookings').select('*').eq('id', bookingId).maybeSingle();
   if (findErr) throw new Error(findErr.message);
   if (!row) return;
+  const wasWaiting = awaitingPayment(row);
   const update: Record<string, any> = { payment_status: 'confirmed', stripe_session_id: session.id };
   if (!['in_progress', 'completed', 'cancelled'].includes(row.status)) update.status = 'booked';
   const paidBy = session.customer_details || {};
@@ -872,6 +874,17 @@ async function markBookingPaid(supabase: any, bookingId: string, session: any): 
   if (paidBy.phone && !row.customer_phone) update.customer_phone = paidBy.phone;
   const { error } = await supabase.from('bookings').update(update).eq('id', bookingId);
   if (error) throw new Error(error.message);
+  // A diagnostic booked with other work is two jobs: one payment for both books both.
+  const { data: others } = await supabase.from('bookings').select('*').eq('transaction_id', bookingId).eq('mechanic_id', row.mechanic_id).neq('id', bookingId);
+  const waiting = (others ?? []).filter(awaitingPayment);
+  if (waiting.length && Number(session.amount_total) / 100 >= [row, ...waiting].reduce((t: number, r: any) => t + Number(r.total_price || 0), 0) - 0.01) {
+    for (const r of waiting) await supabase.from('bookings').update({ payment_status: 'confirmed', status: 'booked', stripe_session_id: session.id }).eq('id', r.id);
+  }
+  // Now it's booked: confirm to the customer and tell the workshop, which hasn't heard of it yet.
+  if (wasWaiting) {
+    if (row.confirmation_sent_at) await releaseConfirmation(supabase, bookingId);   // they were only asked to pay
+    await sendBookingConfirmationEmails(bookingId).catch(e => console.error('[booking-paid] email:', e?.message));
+  }
   // Keep the phone on the account too, only for the customer who was signed in when paying.
   const userId = session.metadata?.userId;
   if (paidBy.phone && userId) await supabase.from('profiles').update({ phone: paidBy.phone }).eq('id', userId);
@@ -1613,10 +1626,10 @@ app.get('/api/mechanic/customers', async (req, res) => {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.json({ customers: [] });
     const { data } = await supabase.from('bookings')
-      .select('customer_name, email, customer_phone, phone, vehicle_rego, created_at')
+      .select('customer_name, email, customer_phone, phone, vehicle_rego, created_at, is_cold_quote, status, payment_status, total_price, quoted_price, quote_items')
       .eq('mechanic_id', mechanicId).order('created_at', { ascending: false });
     const map = new Map<string, any>();
-    (data ?? []).forEach((b: any) => {
+    (data ?? []).filter((b: any) => !awaitingPayment(b)).forEach((b: any) => {
       const key = (b.email || b.customer_phone || b.phone || b.customer_name || '').toLowerCase().trim();
       if (!key) return;
       const existing = map.get(key);
@@ -1835,7 +1848,7 @@ app.get('/api/mechanic/jobs', async (req, res) => {
       .eq('mechanic_id', mechanicId)
       .order('created_at', { ascending: false });
     if (error) return res.status(500).json({ error: error.message });
-    const jobs = data ?? [];
+    const jobs = (data ?? []).filter((j: any) => !awaitingPayment(j));   // not a job until it's paid
     // Enrich with vehicle data (year, make, model, mileage) for use in quote PDFs and display
     const uniqueRegos = [...new Set(jobs.map((j: any) => j.vehicle_rego).filter(Boolean))] as string[];
     if (uniqueRegos.length) {
@@ -3307,18 +3320,19 @@ async function sendBookingConfirmationEmails(bookingId: string, opts: { to?: str
   if (!(await claimConfirmation(supabase, bookingId))) return false;
   const from = MAIL_FROM();
   const quote = data.isQuoteRequest;
+  const unpaid = rows.some(awaitingPayment);
   try {
     await transporter.sendMail({
       from, to,
-      subject: `${quote ? 'Quote Requested' : 'Booking Confirmed'}: Ref #${b.id} (${vehicleLabel})`,
-      html: generateBookingEmailHtml(data),
+      subject: unpaid ? `Not booked yet, pay to confirm: Ref #${b.id} (${vehicleLabel})` : `${quote ? 'Quote Requested' : 'Booking Confirmed'}: Ref #${b.id} (${vehicleLabel})`,
+      html: unpaid ? unbookedEmailHtml(data) : generateBookingEmailHtml(data),
     });
   } catch (e) {
     console.error('[booking-email] dispatch failed:', (e as Error).message);
     await releaseConfirmation(supabase, bookingId);
     return false;
   }
-  if (m?.email) {
+  if (m?.email && !unpaid) {
     await transporter.sendMail({
       from, to: m.email, replyTo: to,
       subject: `${quote ? '[Torqued Quote Request]' : '[New Torqued Booking]'} Ref #${b.id} - ${vehicleLabel} (${plate})`,
@@ -8812,7 +8826,7 @@ app.post('/api/customer/request-cancellation', requireCustomer, async (req, res)
 
     // Tell the workshop.
     const ctx = await getBookingContext(bookingId);
-    if (ctx.mechanicEmail) {
+    if (ctx.mechanicEmail && !awaitingPayment(b)) {
       try {
         const t = getMailTransporter();
         if (t) await t.sendMail({
@@ -8881,7 +8895,9 @@ app.post('/api/customer/reschedule', requireCustomer, async (req, res) => {
     if (error) return res.status(500).json({ error: error.message });
 
     const ctx = await getBookingContext(bookingId);
-    if (ctx.mechanicEmail) {
+    // The workshop hasn't been told about a booking that isn't paid yet.
+    const { data: moved } = await supabase.from('bookings').select('*').eq('id', bookingId).maybeSingle();
+    if (ctx.mechanicEmail && !(moved && awaitingPayment(moved))) {
       try {
         const t = getMailTransporter();
         if (t) await t.sendMail({
@@ -9840,6 +9856,20 @@ function bookingManageButtonsHtml(bookingId: string): string {
   const btn = (href: string, label: string, primary: boolean) => `<a href="${href}" style="display:inline-block;margin:0 8px 8px 0;background:${primary ? EMAIL_DARK : '#ffffff'};color:${primary ? '#ffffff' : EMAIL_DARK};border:1px solid ${EMAIL_DARK};font-family:${EMAIL_BODY_FONT};font-weight:700;font-size:13px;text-decoration:none;padding:11px 22px;border-radius:10px;">${label}</a>`;
   return `<p style="margin:8px 0 10px;font-family:${EMAIL_BODY_FONT};font-size:13px;color:${EMAIL_MUTED};">Plans changed? You can move or cancel your booking online. The workshop's cancellation policy applies.</p>
 <div>${btn(`${base}&action=reschedule`, 'Reschedule', true)}${btn(`${base}&action=cancel`, 'Cancel booking', false)}</div>`;
+}
+
+// An online booking that still needs paying: not booked, with a way to pay, move or cancel it.
+function unbookedEmailHtml(data: any): string {
+  const link = `https://torqued.site/customer?manage_booking=${encodeURIComponent(data.bookingId)}&action=pay`;
+  return emailWrap(`<tr><td style="padding:36px 32px;">
+${emailTitle('Not booked yet')}
+${emailGreeting(data.customerName)}
+${emailPara(`We've saved your <strong>${data.vehicle}</strong> booking, but it isn't booked in${data.mechanicName ? ` with ${data.mechanicName}` : ''} until it's paid. The workshop hasn't received it yet.`)}
+${emailPara(`${data.date ? `Requested drop-off: <strong>${data.date}${data.time ? ` at ${data.time}` : ''}</strong><br/>` : ''}Amount: <strong>$${Number(data.price).toFixed(2)}</strong> (GST incl.)`)}
+<div style="margin:0 0 18px;"><a href="${link}" style="display:inline-block;background:${EMAIL_RED};color:#fff;font-family:${EMAIL_TITLE_FONT};font-weight:900;text-transform:uppercase;font-size:13px;letter-spacing:1px;text-decoration:none;padding:14px 34px;border-radius:12px;">Pay to book</a></div>
+${bookingManageButtonsHtml(String(data.bookingId))}
+${emailPara(`<span style="color:#999;">Kind regards,<br/>The Torqued team</span>`)}
+</td></tr>`);
 }
 
 // Generates a beautiful HTML booking notice for partner workshops
