@@ -34,6 +34,10 @@
       "destination": "/api/index"
     },
     {
+      "source": "/book/:slug",
+      "destination": "/api/index"
+    },
+    {
       "source": "/((?!api).*)",
       "destination": "/index.html"
     }

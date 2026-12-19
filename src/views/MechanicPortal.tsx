@@ -1,5 +1,8 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
+import { ImportWizard } from '../components/ImportWizard';
+import { WidgetSettings } from '../components/WidgetSettings';
+import { VehicleHistory } from '../components/ImportedRecords';
 import { PLANS, LAUNCH_OFFER, planById, PlanTier } from '../plans';
 import { motion, AnimatePresence } from 'motion/react';
 import { ChevronDown,
@@ -175,6 +178,9 @@ const escHtml = (v: any) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g,
 function jobSummaryTitle(j: any): string {
   if ((j?.service_ids || []).includes('ppi')) return 'Pre-Purchase Inspection';
   const qi = j?.quote_items || j?.quoteItems;
+  // Booked through the workshop's own website: the services the customer picked.
+  const booked = (qi?.meta?.widget?.services || []).map((x: any) => x?.name).filter(Boolean);
+  if (booked.length) return booked.join(', ');
   const parts: string[] = Array.isArray(qi?.parts) ? qi.parts.filter((p: any) => p?.name).map((p: any) => String(p.name)) : [];
   const text = (parts.join(' ') + ' ' + (qi?.notes || '') + ' ' + (j?.description || '') + ' ' + (j?.services?.join(' ') || '')).toLowerCase();
   if (/pre.?purchase|ppi/.test(text)) return 'Pre-Purchase Inspection';
@@ -767,12 +773,13 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   };
 
   // ── Channels & quote status (shared by diary + Quotes section) ────────────
-  type Channel = 'online' | 'phone' | 'walk_in' | 'manual';
+  type Channel = 'online' | 'phone' | 'walk_in' | 'manual' | 'website';
   const CHANNEL_META: Record<Channel, { label: string; dot: string; block: string }> = {
     online:  { label: 'Online',  dot: 'bg-blue-500',   block: 'bg-blue-500' },
     phone:   { label: 'Phone',   dot: 'bg-violet-500', block: 'bg-violet-500' },
     walk_in: { label: 'Walk-in', dot: 'bg-amber-500',  block: 'bg-amber-500' },
     manual:  { label: 'Manual',  dot: 'bg-slate-500',  block: 'bg-slate-500' },
+    website: { label: 'Website', dot: 'bg-teal-500',   block: 'bg-teal-500' },   // the workshop's own booking widget
   };
   // Card actions: sentence-case, compact — the Quotes / My Jobs design language.
   type ActTone = 'primary' | 'green' | 'plain' | 'blue' | 'amber' | 'muted';
@@ -803,7 +810,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     completed:   { label: 'Completed', cls: 'bg-emerald-500/15 text-emerald-600 border-emerald-500/30' },
     pending:     { label: 'Pending', cls: 'bg-amber-500/10 text-amber-600 border-amber-500/30' },
   };
-  const channelOf = (row: any): Channel => row?.is_cold_quote ? ((row.quote_items?.meta?.channel as Channel) || 'manual') : 'online';
+  const channelOf = (row: any): Channel => row?.is_cold_quote ? (CHANNEL_META[row.quote_items?.meta?.channel as Channel] ? row.quote_items.meta.channel as Channel : 'manual') : 'online';
   const hasLiveItems = (qi: any) => !!(qi && ((qi.parts || []).some((x: any) => x?.name) || (qi.labourHours || 0) > 0 || (qi.other || []).some((x: any) => x?.name)));
   const quoteHasPrices = (row: any) => (parseFloat(row?.quoted_price) || 0) > 0 || hasLiveItems(row?.quote_items);
   const isDiagRow = (r: any) => (r?.service_ids || []).includes('diag_inspection') || String(r?.description || '').startsWith('[EV Quote Request]');
@@ -1415,7 +1422,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   const [searchQuery, setSearchQuery] = useState('');
   const [billingStartDate, setBillingStartDate] = useState<string | null>(null);
-  const [activeTab, setActiveTab ] = useState('dashboard');
+  const [activeTab, setActiveTab ] = useState(() => ({ '/onboarding/migrate': 'import', '/settings/data/import': 'import', '/settings/booking-widget': 'widget' }[window.location.pathname] || 'dashboard'));
+  const [historyRego, setHistoryRego] = useState<string | null>(null);
   const [jobsSubtab, setJobsSubtab] = useState<'accept' | 'today' | 'upcoming' | 'history' | 'payments' | 'cold'>('accept');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -1902,6 +1910,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     { id: 'calendar', label: 'Calendar', icon: CalendarIcon },
     { id: 'parts', label: 'Parts', icon: Package },
     { id: 'payments', label: 'Payments', icon: CreditCard },
+    { id: 'widget', label: 'Booking widget', icon: ExternalLink },
+    { id: 'import', label: 'Import data', icon: History },
     { id: 'profile', label: 'Profile', icon: User },
   ];
 
@@ -3109,7 +3119,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         <div className="space-y-1">
           <h2 className="text-3xl">Workshop Diary</h2>
           <div className="flex items-center gap-3 flex-wrap text-[10px] font-black uppercase tracking-widest text-muted" aria-label="Booking channels">
-            {(['online', 'phone', 'walk_in'] as const).map(c => (
+            {(['online', 'website', 'phone', 'walk_in'] as const).map(c => (
               <span key={c} className="inline-flex items-center gap-1"><span className={cn('w-2.5 h-2.5 rounded-sm', CHANNEL_META[c].dot)} />{CHANNEL_META[c].label}</span>
             ))}
             <span className="normal-case tracking-normal font-bold">· faded = completed</span>
@@ -3367,6 +3377,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       <h4 className="text-lg font-bold text-foreground truncate">{jobLabel(job)}</h4>
                       <p className="text-[10px] font-black uppercase tracking-widest text-muted">{CHANNEL_META[channelOf(job)].label}{job.customer_name && job.customer_name !== job.vehicle_rego ? ` · ${job.customer_name}` : ''}{job.customer_phone ? ` · ${job.customer_phone}` : ''}</p>
                       <p className="text-sm text-muted truncate">{jobServiceLabel(job)}</p>
+                      {job.vehicle_rego && <button type="button" className="text-xs font-bold text-torqued-red" onClick={(e) => { e.stopPropagation(); setHistoryRego(job.vehicle_rego); }}>Past history · {job.vehicle_rego}</button>}
                     </div>
                     <span className={cn(
                       "text-[10px] font-bold uppercase px-2 py-0.5 rounded shrink-0",
@@ -4158,7 +4169,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     : f === 'not_sent' ? st === 'not_sent'
     : f === 'sent' ? st === 'sent'
     : st === 'booked' || st === 'paid';
-  const channelMatch = (c: typeof quotesChannel, r: any) => c === 'all' ? true : c === 'walk_in' ? ['walk_in', 'manual'].includes(channelOf(r)) : channelOf(r) === c;
+  const channelMatch = (c: typeof quotesChannel, r: any) => c === 'all' ? true : c === 'walk_in' ? ['walk_in', 'manual'].includes(channelOf(r)) : c === 'online' ? ['online', 'website'].includes(channelOf(r)) : channelOf(r) === c;
   const newQuote = () => { setColdForm({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '', channel: 'walk_in' }); setShowColdQuote(true); };
   const renderQuotes = () => {
     const rows = allJobRows.filter(isQuoteRow).sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
@@ -4840,6 +4851,11 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       case 'parts': return renderParts();
       case 'profile': return renderProfile();
       case 'calendar': return renderCalendar();
+      case 'widget': return <WidgetSettings onUpgrade={() => setActiveTab('payments')} />;
+      case 'import': return <ImportWizard onDone={to => setActiveTab(to)} onBook={(c, rego) => {
+        setColdForm({ customerName: c.name || '', email: c.email || '', phone: c.phone || '', rego, make: '', model: '', description: '', date: '', channel: 'phone' });
+        setShowColdQuote(true);
+      }} />;
       default: return renderDashboard();
     }
   };
@@ -5566,7 +5582,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         <div className="hidden md:flex p-8 border-b border-border h-24 items-center">
           <Logo />
         </div>
-        <nav className="flex-1 p-4 space-y-1">
+        <nav className="flex-1 p-4 space-y-1 overflow-y-auto min-h-0">
           {sidebarItems.map(item => (
             <button
               key={item.id}
@@ -5722,6 +5738,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       {selectedJobId && renderHealthReport()}
 
       {/* Cold quote: create a booking for a customer with no prior Torqued relationship */}
+      {historyRego && <VehicleHistory rego={historyRego} onClose={() => setHistoryRego(null)} />}
       {showColdQuote && (
         <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
           <div role="dialog" aria-modal="true" aria-label="New quote" className="font-raleway w-full max-w-3xl bg-background border border-border rounded-3xl p-6 sm:p-8 space-y-5 max-h-[92vh] overflow-y-auto">

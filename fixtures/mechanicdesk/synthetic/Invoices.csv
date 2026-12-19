@@ -1,0 +1,4 @@
+Invoice Number,Invoice Date,Job Number,Rego,Total Incl GST,GST,Status
+INV1,03/02/2026,J100,DEMO01,"$189.75","$24.75",Paid
+INV2,16/11/2023,J101,DEMO02,345.00,45.00,Paid
+INV3,21/06/2026,,DEMO02,75.00,9.78,Unpaid

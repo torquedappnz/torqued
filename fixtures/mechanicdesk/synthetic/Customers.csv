@@ -1,0 +1,6 @@
+﻿Customer ID,First Name,Last Name,Company,Mobile,Email,Address,City
+1,Alex,Sample,,021 000 0001,alex@example.test,"1 Example St",Dunedin
+2,Priya,Example,Example Couriers Ltd,(03) 000 0002,priya@example.test,2 Test Rd,Dunedin
+3,Jordan,Sample,,021 000 0001,,1 Example St,Dunedin
+4,Alex,Sample,,0210000001,alex@example.test,1 Example St,Dunedin
+5,,,,,,,
