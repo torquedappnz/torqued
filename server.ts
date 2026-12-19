@@ -9,6 +9,7 @@ import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { serviceInsight, serviceDateMs, type ServiceInsight } from './src/lib/serviceStatus.js';
+import { statementRoutes } from './src/server/statementRoutes.js';
 
 dotenv.config();
 
@@ -1072,6 +1073,7 @@ app.get('/api/cron/abandoned-bookings', async (req, res) => {
     const secret = process.env.CRON_SECRET;
     if (secret && req.headers.authorization !== `Bearer ${secret}`)
       return res.status(401).json({ error: 'Unauthorized' });
+    await sendMonthlyStatements().catch(e => console.error('[cron/statements]', e.message));
     const swept = await sweepAbandonedDrafts();
     res.json({ ...swept, payoutReport: await emailWeeklyPayoutReport() });
   } catch (err) {
@@ -1681,13 +1683,13 @@ app.post('/api/mechanic/customer-account', async (req, res) => {
     const row: Record<string, any> = { ...clean, updated_at: new Date().toISOString() };
     if (row.regos === undefined) delete row.regos;
     let saved: any = null; let error: any = null;
-    if (account.id) {
-      const owned = await loadOwnedAccount(supabase, account.id, mechanicId);
-      if (!owned) return res.status(404).json({ error: 'Account not found' });
-      ({ data: saved, error } = await supabase.from('customer_accounts').update(row).eq('id', owned.id).select('*').maybeSingle());
-    } else {
-      ({ data: saved, error } = await supabase.from('customer_accounts').insert({ ...row, mechanic_id: mechanicId }).select('*').maybeSingle());
-    }
+    const owned = account.id ? await loadOwnedAccount(supabase, account.id, mechanicId) : null;
+    if (account.id && !owned) return res.status(404).json({ error: 'Account not found' });
+    const write = () => owned
+      ? supabase.from('customer_accounts').update(row).eq('id', owned.id).select('*').maybeSingle()
+      : supabase.from('customer_accounts').insert({ ...row, mechanic_id: mechanicId }).select('*').maybeSingle();
+    ({ data: saved, error } = await write());
+    if (error && /auto_statement/.test(error.message || '')) { delete row.auto_statement; ({ data: saved, error } = await write()); }   // before migration 089
     if (error) return res.status(accountsTableMissing(error) ? 503 : 500).json({ error: accountsTableMissing(error) ? MIGRATION_072_MSG : error.message });
     await refreshAccountSnapshots(supabase, saved).catch(e => console.error('[customer-account] refresh', e));
     res.json({ success: true, account: saved });
@@ -1742,7 +1744,7 @@ app.post('/api/mechanic/quote-bill-to', async (req, res) => {
         const { data: ins, error: insErr } = await supabase.from('customer_accounts').insert({
           mechanic_id: mechanicId, customer_type: c.customer_type, legal_name: c.legal_name, nzbn: c.nzbn,
           name: c.name || c.company || c.legal_name, company: c.company, email: c.email, phone: c.phone,
-          bill_to_address: c.bill_to_address, payment_terms: 'cash', regos: rego ? [rego] : [],
+          bill_to_address: c.bill_to_address, payment_terms: c.customer_type === 'business' ? 'month_20th' : 'cash', regos: rego ? [rego] : [],
         }).select('*').maybeSingle();
         if (insErr) return res.status(accountsTableMissing(insErr) ? 503 : 500).json({ error: accountsTableMissing(insErr) ? MIGRATION_072_MSG : insErr.message });
         account = ins;
@@ -3608,6 +3610,7 @@ function cleanAccountInput(a: any) {
     credit_limit: lim != null && Number.isFinite(lim) ? round2(Math.min(Math.max(lim, 0), 10_000_000)) : null,
     manual_terms: str(a?.manualTerms, 1000),
     auto_email_invoice: a?.autoEmailInvoice !== false,
+    ...(typeof a?.autoStatement === 'boolean' ? { auto_statement: a.autoStatement } : {}),
     regos: Array.isArray(a?.regos) ? [...new Set(a.regos.map((r: any) => String(r).toUpperCase().trim()).filter(Boolean))].slice(0, 50) as string[] : undefined,
   };
 }
@@ -3968,6 +3971,20 @@ ${emailPara(`Pay securely online — card, Afterpay or Klarna.`)}
 ${emailPara(`<span style="color:#999;">Kind regards,<br/>The Torqued team</span>`)}
 </td></tr>`);
 }
+
+// Business account statements: on demand, and on the 1st for the month before
+const sendMonthlyStatements = statementRoutes(app, {
+  getSupabaseAdmin, paymentSummary, nzToday: nzTodayIso,
+  mailer: () => {
+    const transporter = getMailTransporter();
+    if (!transporter) return null;
+    return async ({ to, replyTo, subject, heading, paragraphs, attachment }) => {
+      await transporter.sendMail({ from: MAIL_FROM(), to, replyTo, subject,
+        html: emailWrap(`<tr><td style="padding:36px 32px;">${emailTitle(heading)}${paragraphs.map(p => emailPara(p)).join('')}</td></tr>`),
+        attachments: [{ ...attachment, contentType: 'application/pdf' }] });
+    };
+  },
+});
 
 // POST /api/mechanic/invoice-torqued — "Invoice with Torqued": email the customer a
 // secure pay link for the balance. Always returns the link so it can be texted
