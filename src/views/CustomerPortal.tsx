@@ -6865,7 +6865,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           <>
                             {parts.map((p: any, i: number) => (
                               <div key={i} className="flex justify-between text-xs">
-                                <span className="text-foreground/80">{p.name}{p.qty > 1 ? ` ×${p.qty}` : ''}</span>
+                                <span className="text-foreground/80">{p.name}{p.qty && p.qty !== 1 ? ` ×${p.qty}` : ''}</span>
                                 <span className="font-mono">${((p.unitPrice || 0) * (p.qty || 1)).toFixed(2)}</span>
                               </div>
                             ))}

@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
 import { AccountPanel } from '../components/AccountPanel';
+import { DecimalInput } from '../components/DecimalInput';
 import { PLANS, LAUNCH_OFFER, planById, PlanTier } from '../plans';
 import { motion, AnimatePresence } from 'motion/react';
 import { ChevronDown,
@@ -566,7 +567,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   };
 
   const fetchDataUrl = (src: string): Promise<string | null> => new Promise(resolve => {
-    fetch(src).then(r => r.blob()).then(b => { const fr = new FileReader(); fr.onloadend = () => resolve(fr.result as string); fr.onerror = () => resolve(null); fr.readAsDataURL(b); }).catch(() => resolve(null));
+    setTimeout(() => resolve(null), 2500);
+    fetch(src).then(r => r.ok && /^image\//.test(r.headers.get('content-type') || '') ? r.blob() : Promise.reject()).then(b => { const fr = new FileReader(); fr.onloadend = () => resolve(fr.result as string); fr.onerror = () => resolve(null); fr.readAsDataURL(b); }).catch(() => resolve(null));
   });
 
   // Prior completed week (Mon 00:00 → Sun 23:59) relative to now
@@ -732,7 +734,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       otherList.forEach((o: any) => row(o.name, `$${Number(o.amount || 0).toFixed(2)}`));
       if (qi.discount > 0) row('Discount', `-$${Number(qi.discount).toFixed(2)}`);
     } else if (parts.length > 0 || labourTotal > 0) {
-      parts.forEach((p: any) => row(`${p.name}${p.qty > 1 ? '  x' + p.qty : ''}`, `$${((p.qty || 1) * (p.unitPrice || 0)).toFixed(2)}`));
+      parts.forEach((p: any) => row(`${p.name}${p.qty && p.qty !== 1 ? '  x' + p.qty : ''}`, `$${((p.qty || 1) * (p.unitPrice || 0)).toFixed(2)}`));
       if (labourTotal > 0) row(`Labour (${qi.labourHours}h @ $${qi.labourRate}/hr)`, `$${labourTotal.toFixed(2)}`);
       otherList.forEach((o: any) => row(o.name, `$${Number(o.amount || 0).toFixed(2)}`));
       if (qi.shopFee > 0) row('Workshop fee (freight, sundries & consumables)', `$${Number(qi.shopFee).toFixed(2)}`);
@@ -981,6 +983,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   );
   const customerForRow = (r: any) => ({ name: r?.customer_name && r.customer_name !== r.vehicle_rego ? r.customer_name : '', email: r?.email || r?.customer_email || '', phone: r?.customer_phone || r?.phone || '', regos: r?.vehicle_rego ? [r.vehicle_rego] : [] });
   const rowsForCustomer = (c: any) => allJobRows.filter((r: any) => {
+    if (c?.account?.id && r.quote_items?.meta?.billTo?.accountId === c.account.id) return true;
     const em = String(r.email || r.customer_email || '').toLowerCase().trim();
     const ph = digitsOnly(r.customer_phone || r.phone);
     if (c?.email && em && em === String(c.email).toLowerCase().trim()) return true;
@@ -1019,17 +1022,22 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const qi = !hasLiveItems(qiIn) && qiIn?.draft?.items ? qiIn.draft.items : qiIn;
     const parts = Array.isArray(qi?.parts) ? qi.parts.filter((x: any) => x?.name) : [];
     const other = Array.isArray(qi?.other) ? qi.other.filter((x: any) => x?.name) : [];
-    const d = { parts, labourHours: qi?.labourHours || 0, labourRate: qi?.labourRate || 0, other, shopFee: qi?.shopFee || 0, discount: qi?.discount || 0, notes: qi?.notes || '', total: 0 };
-    const computed = parts.reduce((t: number, x: any) => t + (x.qty || 0) * (x.unitPrice || 0), 0) + d.labourHours * d.labourRate
-      + other.reduce((t: number, x: any) => t + (x.amount || 0), 0) + d.shopFee - d.discount;
+    const num = (v: any) => Number(v) || 0;
+    const d = { parts: parts.map((x: any) => ({ ...x, qty: num(x.qty), unitPrice: num(x.unitPrice) })), labourHours: num(qi?.labourHours), labourRate: num(qi?.labourRate),
+      other: other.map((x: any) => ({ ...x, amount: num(x.amount) })), shopFee: num(qi?.shopFee), discount: num(qi?.discount), notes: String(qi?.notes || ''), total: 0 };
+    const computed = d.parts.reduce((t: number, x: any) => t + x.qty * x.unitPrice, 0) + d.labourHours * d.labourRate
+      + d.other.reduce((t: number, x: any) => t + x.amount, 0) + d.shopFee - d.discount;
     d.total = computed > 0 ? Math.max(0, computed) : fallbackTotal;
     return d;
   };
+  // Browsers can silently block a download a script starts, so the file is also offered as a
+  // link to press, which they allow.
   const downloadBase64Pdf = (b64: string, filename: string) => {
     const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-    const a = document.createElement('a'); a.href = url; a.download = filename; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    const a = document.createElement('a'); a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setPdfReady(prev => { if (prev) URL.revokeObjectURL(prev.url); return { url, filename }; });
   };
   // Merge a fresh booking row from the server into every list that shows it.
   const upsertRow = (row: any) => {
@@ -1417,6 +1425,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [searchQuery, setSearchQuery] = useState('');
   const [billingStartDate, setBillingStartDate] = useState<string | null>(null);
   const [activeTab, setActiveTab ] = useState('dashboard');
+  const [pdfReady, setPdfReady] = useState<{ url: string; filename: string } | null>(null);
   const [jobsSubtab, setJobsSubtab] = useState<'accept' | 'today' | 'upcoming' | 'history' | 'payments' | 'cold'>('accept');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -2489,7 +2498,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   <div className="rounded-xl border border-border bg-background p-3 space-y-1.5">
                     <p className="text-xs font-semibold text-muted">What you quoted</p>
                     {(qi.parts || []).filter((p: any) => p.name).map((p: any, i: number) => (
-                      <div key={`p${i}`} className="flex justify-between text-xs"><span className="text-foreground">{p.name}{p.qty > 1 ? ` ×${p.qty}` : ''}</span><span className="text-muted tabular-nums">{formatCurrency((p.qty || 0) * (p.unitPrice || 0))}</span></div>
+                      <div key={`p${i}`} className="flex justify-between text-xs"><span className="text-foreground">{p.name}{p.qty && p.qty !== 1 ? ` ×${p.qty}` : ''}</span><span className="text-muted tabular-nums">{formatCurrency((p.qty || 0) * (p.unitPrice || 0))}</span></div>
                     ))}
                     {qi.labourHours > 0 && (
                       <div className="flex justify-between text-xs"><span className="text-foreground">Labour ({qi.labourHours}h @ {formatCurrency(qi.labourRate || 0)})</span><span className="text-muted tabular-nums">{formatCurrency((qi.labourHours || 0) * (qi.labourRate || 0))}</span></div>
@@ -4176,7 +4185,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const downloadRow = async (r: any) => {
       setQuoteRowBusy(r.id);
       try { downloadBase64Pdf(await buildQuotePdf(rowToJobShape(r), quoteDataFromItems(r.quote_items, quoteTotalOf(r))), `Torqued-Quote-${String(r.id).toUpperCase()}.pdf`); }
-      catch { alert('Could not build the PDF.'); }
+      catch (e: any) { console.error('[quote pdf]', e); alert(`Could not build the PDF: ${e?.message || 'unknown error'}`); }
       finally { setQuoteRowBusy(null); }
     };
     const emailRow = async (r: any) => {
@@ -4362,7 +4371,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         return [c.name, c.email, c.phone, c.account?.company, c.account?.legal_name, ...(c.regos || [])].join(' ').toLowerCase().includes(q);
       }).map((c, i) => {
         const a = c.account;
-        const owing = a ? accountOwing(a.id) : 0;
+        const owing = a ? (a.balance ?? accountOwing(a.id)) : 0;
         const lim = a?.credit_limit != null ? Number(a.credit_limit) : null;
         return (
           <Card key={a?.id || i} className="p-4 bg-card border-border flex items-start sm:items-center justify-between gap-3 flex-col sm:flex-row">
@@ -4373,9 +4382,9 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 {a && a.payment_terms !== 'cash' && <span className={cn(PILL, 'bg-violet-500/10 text-violet-600 border-violet-500/30')}>{a.payment_terms === 'claim' ? 'Insurance / MBI' : 'On account'}</span>}
               </div>
               <p className="text-sm text-muted truncate">{[a?.customer_type === 'business' && c.name ? `Contact: ${c.name}` : null, c.email, c.phone, c.regos?.length ? c.regos.join(', ') : null].filter(Boolean).join(' · ')}</p>
-              {a && (owing > 0 || lim != null) && (
+              {a && (owing !== 0 || lim != null) && (
                 <p className={cn('text-xs font-semibold', lim != null && owing > lim ? 'text-torqued-red' : 'text-muted')}>
-                  {formatCurrency(owing)} owing{lim != null ? ` · credit limit ${formatCurrency(lim)}${owing > lim ? ` — over by ${formatCurrency(owing - lim)}` : ''}` : ''}
+                  {formatCurrency(Math.abs(owing))} {owing < 0 ? 'in credit' : 'owing'}{lim != null ? ` · credit limit ${formatCurrency(lim)}${owing > lim ? ` — over by ${formatCurrency(owing - lim)}` : ''}` : ''}
                 </p>
               )}
             </div>
@@ -5733,7 +5742,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
           <div role="dialog" aria-modal="true" aria-label="New quote" className="font-raleway w-full max-w-3xl bg-background border border-border rounded-3xl p-6 sm:p-8 space-y-5 max-h-[92vh] overflow-y-auto">
             <div>
-              <h3 className="text-2xl tracking-tight text-foreground">New quote</h3>
+              <h3 className="font-raleway font-bold normal-case text-2xl tracking-tight text-foreground">New quote</h3>
               <p className="text-xs text-muted">Phone booking or walk-in. Add an email to send the quote; without one it's still saved and downloadable as a PDF. If they pay online you receive the full amount — Torqued takes no commission.</p>
             </div>
             <div className="flex gap-1 p-1 bg-background border border-border rounded-xl" role="radiogroup" aria-label="How did this customer contact you?">
@@ -6013,14 +6022,6 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             catch (e: any) { alert(e?.message || 'Could not add it to the calendar.'); }
             finally { setQSending(false); }
           };
-          const invoiceNow = async () => {
-            if (!row) return;
-            setQSending(true);
-            let saved: any = null;
-            try { saved = await persistNow(); } catch (e: any) { alert(e?.message || 'Could not save the quote.'); setQSending(false); return; }
-            setQSending(false);
-            await invoiceWithTorqued(saved?.row || { ...row, quoted_price: qTotal });
-          };
           const fmtWhen = (d: any) => d ? new Date(d).toLocaleString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '';
           const cust = row ? customerForRow(row) : null;
           const custRows = cust ? rowsForCustomer(cust) : [];
@@ -6099,7 +6100,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           <div key={i} className="space-y-1">
                             <div className="grid grid-cols-[minmax(0,1fr)_64px_96px_auto] sm:grid-cols-[minmax(0,1fr)_76px_120px_110px_84px] gap-2 items-center">
                               <input aria-label={`Part ${i + 1} name`} value={p.name} onChange={e => { const n=[...qParts]; n[i]={...p,name:e.target.value}; setQParts(n); }} placeholder="Part name" className={UI_INPUT} />
-                              <input aria-label={`Part ${i + 1} quantity`} type="number" min={0} value={p.qty||''} onChange={e => { const n=[...qParts]; n[i]={...p,qty:parseInt(e.target.value)||0}; setQParts(n); }} placeholder="Qty" className={UI_INPUT} />
+                              <DecimalInput aria-label={`Part ${i + 1} quantity`} value={p.qty || 0} onValue={qty => { const n=[...qParts]; n[i]={...p,qty}; setQParts(n); }} placeholder="Qty" className={UI_INPUT} />
                               <input aria-label={`Part ${i + 1} unit price`} type="number" min={0} step="0.01" value={p.unitPrice||''} onChange={e => { const n=[...qParts]; n[i]={...p,unitPrice:parseFloat(e.target.value)||0}; setQParts(n); }} placeholder="$ each" className={UI_INPUT} />
                               <span className="hidden sm:block text-right text-sm font-semibold tabular-nums">{formatCurrency((p.qty || 0) * (p.unitPrice || 0))}</span>
                               <div className="flex items-center justify-end gap-1">
@@ -6114,7 +6115,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                                   : <><span className="font-semibold text-amber-600">To order{stk ? ` (only ${stk} in stock)` : ''}</span>
                                       {partsToOrder.some(po => po.name.trim().toLowerCase() === p.name.trim().toLowerCase())
                                         ? <span className="font-semibold text-emerald-600 inline-flex items-center gap-1"><CheckCircle2 size={12} /> On the order list</span>
-                                        : <button onClick={() => savePartsToOrder([...partsToOrder, { id: Math.random().toString(36).slice(2), name: p.name, qty: needed || 1, forRego: quoteJob?.reg }])} className="font-semibold text-torqued-red underline underline-offset-2">+ add to order list</button>}</>}
+                                        : <button onClick={() => savePartsToOrder([...partsToOrder, { id: Math.random().toString(36).slice(2), name: p.name, qty: Math.ceil(needed) || 1, forRego: quoteJob?.reg }])} className="font-semibold text-torqued-red underline underline-offset-2">+ add to order list</button>}</>}
                               </div>
                             )}
                           </div>
@@ -6341,10 +6342,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                           {pay.depositOutstanding > 0 && <p className="text-xs font-semibold text-amber-600">Deposit of {formatCurrency(pay.depositOutstanding)} still to collect before work starts.</p>}
                           {pay.ledger.length > 0 && <ul className="divide-y divide-border border-t border-border mt-2">{pay.ledger.map((x: any) => renderLedgerItem(row, x))}</ul>}
                         </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <Button size="sm" variant="outline" className="border-border text-foreground px-2" onClick={() => openPayModal({ ...row, quoted_price: qTotal > 0 ? qTotal : row.quoted_price }, pay.depositOutstanding > 0 ? 'deposit' : 'credit')}>+ Deposit / credit</Button>
-                          <Button size="sm" variant="outline" className="border-border text-foreground px-2" disabled={qSending || !(qTotal > 0) || !(pay.balance > 0)} onClick={invoiceNow}>Invoice via Torqued</Button>
-                        </div>
+                        <Button size="sm" variant="outline" fullWidth className="border-border text-foreground" onClick={() => openPayModal({ ...row, quoted_price: qTotal > 0 ? qTotal : row.quoted_price }, pay.depositOutstanding > 0 ? 'deposit' : 'credit')}>+ Deposit / credit</Button>
                       </section>
                     )}
 
@@ -6375,6 +6373,15 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           );
         })()}
       </AnimatePresence>
+
+      {pdfReady && (
+        <div role="status" className="font-raleway fixed bottom-4 left-1/2 -translate-x-1/2 z-[300] flex items-center gap-4 bg-card backdrop-blur-xl border border-border rounded-2xl shadow-2xl px-5 py-3 text-sm max-w-[94vw]">
+          <span className="text-foreground truncate">{pdfReady.filename} is ready.</span>
+          <a href={pdfReady.url} target="_blank" rel="noreferrer" className="font-bold text-torqued-red whitespace-nowrap">Open</a>
+          <a href={pdfReady.url} download={pdfReady.filename} className="font-bold text-torqued-red whitespace-nowrap">Save</a>
+          <button type="button" aria-label="Dismiss" className="text-muted hover:text-foreground" onClick={() => setPdfReady(null)}><X size={16} /></button>
+        </div>
+      )}
 
       {/* Customer profile — transaction history, deposits & credit */}
       {custPanel && (() => {
@@ -6618,7 +6625,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           const qi = row?.quote_items || {};
           const { meta: _m, draft, ...live } = qi as any;
           const lines: { label: string; amount: number }[] = [];
-          (live.parts || []).filter((p: any) => p?.name).forEach((p: any) => lines.push({ label: `${p.name}${(p.qty || 1) > 1 ? ` ×${p.qty}` : ''}`, amount: (Number(p.qty) || 1) * (Number(p.unitPrice) || 0) }));
+          (live.parts || []).filter((p: any) => p?.name).forEach((p: any) => lines.push({ label: `${p.name}${(p.qty || 1) !== 1 ? ` ×${p.qty}` : ''}`, amount: (Number(p.qty) || 1) * (Number(p.unitPrice) || 0) }));
           if (Number(live.labourHours) > 0) lines.push({ label: `Labour (${live.labourHours} h)`, amount: Number(live.labourHours) * (Number(live.labourRate) || 0) });
           (live.other || []).filter((o: any) => o?.name || o?.label).forEach((o: any) => lines.push({ label: o.name || o.label, amount: Number(o.amount) || 0 }));
           if (Number(live.shopFee) > 0) lines.push({ label: 'Workshop fee', amount: Number(live.shopFee) });

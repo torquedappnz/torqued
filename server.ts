@@ -9,7 +9,7 @@ import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { serviceInsight, serviceDateMs, type ServiceInsight } from './src/lib/serviceStatus.js';
-import { statementRoutes } from './src/server/statementRoutes.js';
+import { statementRoutes, accountPosition } from './src/server/statementRoutes.js';
 import { awaitingPayment } from './src/lib/bookingState.js';
 
 dotenv.config();
@@ -1626,7 +1626,7 @@ app.get('/api/mechanic/customers', async (req, res) => {
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.json({ customers: [] });
     const { data } = await supabase.from('bookings')
-      .select('customer_name, email, customer_phone, phone, vehicle_rego, created_at, is_cold_quote, status, payment_status, total_price, quoted_price, quote_items')
+      .select('*')
       .eq('mechanic_id', mechanicId).order('created_at', { ascending: false });
     const map = new Map<string, any>();
     (data ?? []).filter((b: any) => !awaitingPayment(b)).forEach((b: any) => {
@@ -1646,7 +1646,11 @@ app.get('/api/mechanic/customers', async (req, res) => {
     // Credit / bill-to accounts (migration 072). Missing table = accounts not set up yet.
     const { data: accts, error: aErr } = await supabase.from('customer_accounts').select('*').eq('mechanic_id', mechanicId).order('created_at', { ascending: false });
     const digits = (v: any) => String(v || '').replace(/\D/g, '');
+    // Empty before migration 089.
+    const credits = (await supabase.from('account_credits').select('*').eq('mechanic_id', mechanicId)).data ?? [];
     for (const a of accts ?? []) {
+      // What the account owes (below zero = in credit), the same figure as its statement.
+      a.balance = accountPosition(a, data ?? [], credits.filter((c: any) => c.account_id === a.id), paymentSummary).balance;
       const em = String(a.email || '').toLowerCase().trim(); const ph = digits(a.phone);
       const hit = list.find(c => !c.account && ((em && String(c.email || '').toLowerCase().trim() === em) || (ph && digits(c.phone) === ph)));
       if (hit) { hit.account = a; hit.regos = [...new Set([...(hit.regos || []), ...(a.regos || [])])]; }
@@ -4339,7 +4343,7 @@ function quoteLinesOf(qi: any) {
   if (!qi || typeof qi !== 'object') return [];
   const out: { label: string; amount: number }[] = [];
   (Array.isArray(qi.parts) ? qi.parts : []).filter((p: any) => p?.name).forEach((p: any) =>
-    out.push({ label: `${p.name}${(p.qty || 1) > 1 ? ` ×${p.qty}` : ''}`, amount: round2((Number(p.qty) || 1) * (Number(p.unitPrice) || 0)) }));
+    out.push({ label: `${p.name}${(p.qty || 1) !== 1 ? ` ×${p.qty}` : ''}`, amount: round2((Number(p.qty) || 1) * (Number(p.unitPrice) || 0)) }));
   const lh = Number(qi.labourHours) || 0;
   if (lh > 0) out.push({ label: `Labour (${lh} hr${lh === 1 ? '' : 's'})`, amount: round2(lh * (Number(qi.labourRate) || 0)) });
   (Array.isArray(qi.other) ? qi.other : []).filter((o: any) => o?.name).forEach((o: any) => out.push({ label: o.name, amount: round2(Number(o.amount) || 0) }));

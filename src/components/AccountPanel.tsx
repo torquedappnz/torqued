@@ -42,13 +42,13 @@ export function AccountPanel({ customer, jobs, onAccount }: { customer: any; job
     act(async () => {
       const d = await api('/api/mechanic/account-credit', { accountId: account?.id, customer: account ? undefined : { name: customer.name, email: customer.email, phone: customer.phone, regos: customer.regos }, amount: form.amount, method: form.method, note: form.note });
       setPosition(d); setAdding(false); setForm({ amount: '', method: 'bank_transfer', note: '' });
-      if (!account) onAccount(d.account);
+      onAccount(d.account);   // the customer list shows the balance too
       setNotice('Credit added.');
     });
   };
   const voidCredit = (id: string) => {
     if (!window.confirm('Remove this credit? Use this only for an entry made by mistake.')) return;
-    act(async () => setPosition(await api('/api/mechanic/account-credit/void', { id })));
+    act(async () => { setPosition(await api('/api/mechanic/account-credit/void', { id })); onAccount(account); });
   };
   const statement = (email: boolean) => act(async () => {
     const d = await api('/api/mechanic/account-statement', { accountId: account.id, period, email });
