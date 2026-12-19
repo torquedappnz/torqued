@@ -29,20 +29,19 @@ interface AuthContextType {
   // Shared
   logout: () => Promise<void>;
   registerVehicle: (vehicle: Vehicle) => Promise<void>;
-  updateProfile: (updates: Partial<UserProfile>) => Promise<void>;
+  updateProfile: (updates: EditableProfile) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-function toDbFields(profile: Partial<UserProfile>) {
+// The only profile fields the database lets the browser change (migration 081).
+type EditableProfile = Partial<Pick<UserProfile, 'name' | 'phone' | 'homeLocation'>>;
+
+function toDbFields(profile: EditableProfile) {
   const fields: Record<string, any> = {};
-  if (profile.email !== undefined) fields.email = profile.email;
   if (profile.name !== undefined) fields.name = profile.name;
-  if (profile.role !== undefined) fields.role = profile.role;
   if (profile.phone !== undefined) fields.phone = profile.phone;
   if (profile.homeLocation !== undefined) fields.home_location = profile.homeLocation;
-  if (profile.subscriptionActive !== undefined) fields.subscription_active = profile.subscriptionActive;
-  if (profile.stripeSubscriptionId !== undefined) fields.stripe_subscription_id = profile.stripeSubscriptionId;
   return fields;
 }
 
@@ -100,24 +99,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
-    // No row returned. Create one only if it truly doesn't exist (ignoreDuplicates
-    // so we never clobber an existing subscription_active), then re-read the truth.
-    const role = (supabaseUser.user_metadata?.role as 'customer' | 'mechanic') || 'mechanic';
-    const newProfile = {
-      id: supabaseUser.id,
-      email: supabaseUser.email ?? '',
-      name: supabaseUser.user_metadata?.name ?? supabaseUser.user_metadata?.full_name ?? 'User',
-      role,
-      subscription_active: role === 'mechanic' ? false : null,
-    };
-
-    await supabase.from('profiles').upsert(newProfile, { onConflict: 'id', ignoreDuplicates: true });
-
-    // Re-read so we reflect any existing subscription_active rather than the default
-    const { data: fresh } = await supabase.from('profiles').select('*').eq('id', supabaseUser.id).single();
-    const finalRow = fresh || { ...newProfile, phone: null, home_location: null, stripe_subscription_id: null };
-    setUserProfile({ ...fromDbRow(finalRow), vehicles: [] });
-    setUserRole(finalRow.role);
+    // No row returned: the sign-up trigger creates profiles, and the browser can't.
+    // Show the basics for this session; the server still checks the database.
+    const role = (supabaseUser.user_metadata?.role as 'customer' | 'mechanic') || 'customer';
+    setUserProfile({
+      ...fromDbRow({
+        id: supabaseUser.id,
+        email: supabaseUser.email ?? '',
+        name: supabaseUser.user_metadata?.name ?? supabaseUser.user_metadata?.full_name ?? 'User',
+        role,
+        subscription_active: role === 'mechanic' ? false : null,
+      }),
+      vehicles: [],
+    });
+    setUserRole(role);
   };
 
   useEffect(() => {
@@ -291,7 +286,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUserProfile(prev => prev ? { ...prev, vehicles: [...(prev.vehicles ?? []), vehicle] } : null);
   };
 
-  const updateProfile = async (updates: Partial<UserProfile>) => {
+  const updateProfile = async (updates: EditableProfile) => {
     if (!user) return;
     const dbFields = toDbFields(updates);
     if (Object.keys(dbFields).length === 0) return;
