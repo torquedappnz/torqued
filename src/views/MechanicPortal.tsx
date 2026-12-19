@@ -937,10 +937,11 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       const desc = String(j.description || '').replace(/^\[EV Quote Request\]\s*/, '').trim();
       const notes = [qi.notes, desc && desc !== qi.notes ? desc : ''].filter(Boolean).join(' — ');
       const flag = paymentFlag(j);
-      const money = j.status === 'completed' && !flag ? 'Nothing owing' : flag ? flag.text : 'Paid / nothing owing';
+      const ps = paySummary(j);
+      const money = flag ? flag.text : !ps.online && !(ps.total > 0) ? 'Not priced yet' : j.status === 'completed' ? 'Nothing owing' : 'Paid / nothing owing';
       return `<tr>
         <td class="t">${escHtml(when)}<div class="s">${escHtml(CHANNEL_META[channelOf(j)].label)}${j.status === 'in_progress' ? ' · in progress' : j.status === 'completed' ? ' · done' : ''}</div></td>
-        <td><b>${escHtml(car || 'Vehicle not given')}</b>${j.vehicle_rego ? `<div class="rego">${escHtml(j.vehicle_rego)}</div>` : ''}<div class="s">${escHtml([who, phone].filter(Boolean).join(' · '))}</div></td>
+        <td><b>${escHtml(car || 'Vehicle not given')}</b>${j.vehicle_rego ? `<div><span class="rego">${escHtml(j.vehicle_rego)}</span></div>` : ''}<div class="s">${escHtml([who, phone].filter(Boolean).join(' · '))}</div></td>
         <td>${escHtml(work)}${parts.length ? `<div class="s">Parts: ${escHtml(parts.join(', '))}</div>` : ''}${notes ? `<div class="s">${escHtml(notes)}</div>` : ''}</td>
         <td class="m${flag?.tone === 'red' ? ' red' : ''}">${escHtml(money)}</td>
         <td class="w"></td>
@@ -960,7 +961,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       .empty { padding: 30px; text-align: center; color: #666 }
     </style></head><body>
       <h1>${escHtml(profileData.name || 'Workshop')} — Daily Runsheet</h1>
-      <div class="sub">${escHtml(dayTitle)} · ${jobs.length} job${jobs.length === 1 ? '' : 's'}${crew.length ? ` · On: ${escHtml(crew.join(', '))}` : ''}</div>
+      <div class="sub">${escHtml(dayTitle)} · ${jobs.length} job${jobs.length === 1 ? '' : 's'} · Printed ${escHtml(new Date().toLocaleString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }))}${crew.length ? ` · On: ${escHtml(crew.join(', '))}` : ''}</div>
       ${jobs.length ? `<table><thead><tr><th>Time</th><th>Vehicle / customer</th><th>Work</th><th>Collect</th><th>Tech notes</th><th>Done</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">Nothing booked for this day.</div>'}
     </body></html>`;
     const w = window.open('', '_blank');
@@ -970,6 +971,13 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     w.focus();
     w.print();
   };
+  const runsheetPicker = (iso: string, onPick: (v: string) => void) => (
+    <div className="flex items-center justify-center gap-2 flex-wrap">
+      <input type="date" value={iso} aria-label="Runsheet date" onChange={e => { if (e.target.value) onPick(e.target.value); }}
+        className="bg-background border border-border rounded-lg px-3 py-1.5 text-xs font-bold text-foreground outline-none focus:border-torqued-red" />
+      <Button variant="outline" size="sm" className="border-border text-foreground hover:bg-background whitespace-nowrap" onClick={() => printRunsheet(iso)}>🖨 Print runsheet</Button>
+    </div>
+  );
   const customerForRow = (r: any) => ({ name: r?.customer_name && r.customer_name !== r.vehicle_rego ? r.customer_name : '', email: r?.email || r?.customer_email || '', phone: r?.customer_phone || r?.phone || '', regos: r?.vehicle_rego ? [r.vehicle_rego] : [] });
   const rowsForCustomer = (c: any) => allJobRows.filter((r: any) => {
     const em = String(r.email || r.customer_email || '').toLowerCase().trim();
@@ -1415,6 +1423,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [calendarView, setCalendarView] = useState<'day' | 'week' | 'month'>('week');
   const [calendarMonth, setCalendarMonth] = useState(() => { const d = new Date(); return { year: d.getFullYear(), month: d.getMonth() }; });
   const [calendarDayDate, setCalendarDayDate] = useState<string>(() => localISO(new Date()));
+  const [runsheetDate, setRunsheetDate] = useState<string>(() => localISO(new Date()));
   const [parts, setParts] = useState<InventoryPart[]>([]);
   const [partCategories, setPartCategories] = useState<{ id: number; slug: string; display: string; job_group: string }[]>([]);
   const [reorderQueue, setReorderQueue] = useState<any[]>([]);
@@ -2055,8 +2064,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 </div>
               ))}
             </div>
-            <div className="flex gap-2">
-              <Button variant="outline" fullWidth size="sm" className="border-border text-foreground hover:bg-background" onClick={() => printRunsheet(localISO(new Date()))}>🖨 Print today's runsheet</Button>
+            <div className="space-y-2">
+              {runsheetPicker(runsheetDate, setRunsheetDate)}
               <Button variant="outline" fullWidth size="sm" className="border-border text-foreground hover:bg-background" onClick={() => setActiveTab('calendar')}>View Full Calendar</Button>
             </div>
           </Card>
@@ -3096,7 +3105,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         );
       })()}
 
-      <div className="flex justify-between items-center">
+      <div className="flex justify-between items-center flex-wrap gap-3">
         <div className="space-y-1">
           <h2 className="text-3xl">Workshop Diary</h2>
           <div className="flex items-center gap-3 flex-wrap text-[10px] font-black uppercase tracking-widest text-muted" aria-label="Booking channels">
@@ -3106,7 +3115,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <span className="normal-case tracking-normal font-bold">· faded = completed</span>
           </div>
         </div>
-        <Button size="sm" className="bg-torqued-red text-white ml-auto mr-2" onClick={() => newDiaryBooking(calendarView === 'day' ? calendarDayDate : localISO(new Date()))}>+ New booking</Button>
+        <div className="ml-auto">{runsheetPicker(calendarView === 'day' ? calendarDayDate : runsheetDate, v => { setRunsheetDate(v); if (calendarView === 'day') setCalendarDayDate(v); })}</div>
+        <Button size="sm" className="bg-torqued-red text-white mr-2" onClick={() => newDiaryBooking(calendarView === 'day' ? calendarDayDate : localISO(new Date()))}>+ New booking</Button>
         <div className="flex bg-card p-1 rounded-xl border border-border">
           {(['day', 'week', 'month'] as const).map(v => (
             <button
@@ -3322,7 +3332,6 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <button onClick={() => shiftDate(1)} className="p-2 hover:bg-card rounded-full text-foreground"><ChevronRight size={20} /></button>
              </div>
              <div className="flex items-center gap-2">
-               <Button variant="outline" size="sm" className="border-border text-foreground" onClick={() => printRunsheet(calendarDayDate)}>🖨 Print runsheet</Button>
                <Button variant="outline" size="sm" className="border-border text-foreground" onClick={() => setCalendarDayDate(localISO(new Date()))}>Today</Button>
              </div>
           </div>
