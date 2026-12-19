@@ -6,10 +6,10 @@ import type { FieldSpec } from '../lib/migration/sources/mechanicdesk/defaultMap
 import { mechanicFetch } from '../lib/mechanicFetch';
 import { Card } from './Card';
 import { Button } from './Button';
-import { ImportedRecords, api, inputCls, type ImportedCustomer } from './ImportedRecords';
+import { api, inputCls } from './ImportedRecords';
 
 interface File_ { id: string; name: string; sheet: string; category: Category | 'ignore'; rows: number; headers: string[]; samples: string[][]; mapping: Record<string, string>; missing: string[][]; }
-type Step = 'start' | 'range' | 'export' | 'upload' | 'columns' | 'preview' | 'running' | 'done';
+type Step = 'range' | 'export' | 'upload' | 'columns' | 'preview' | 'running' | 'done';
 
 const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const nz = (d: string | null) => d ? d.split('-').reverse().join('/') : '';
@@ -20,8 +20,8 @@ const PRESETS = [
 ];
 const outline = 'text-foreground border-border';
 
-export function ImportWizard({ onBook, onDone }: { onBook: (c: ImportedCustomer, rego: string) => void; onDone: (to: 'widget' | 'profile') => void }) {
-  const [step, setStep] = useState<Step>('start');
+export function ImportWizard({ onDone }: { onDone: (to: 'profile' | 'customers') => void }) {
+  const [step, setStep] = useState<Step>('range');
   const [history, setHistory] = useState<any[]>([]);
   const [fields, setFields] = useState<Record<string, FieldSpec[]>>({});
   const [required, setRequired] = useState<Record<string, string[][]>>({});
@@ -36,7 +36,6 @@ export function ImportWizard({ onBook, onDone }: { onBook: (c: ImportedCustomer,
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [drag, setDrag] = useState(false);
-  const [recordsKey, setRecordsKey] = useState(0);
   const running = useRef(false);
 
   const refresh = useCallback(() => api('/api/mechanic/import').then(d => { setHistory(d.imports); setFields(d.fields); setRequired(d.required); }).catch(e => setError(e.message)), []);
@@ -95,7 +94,7 @@ export function ImportWizard({ onBook, onDone }: { onBook: (c: ImportedCustomer,
     try {
       let done = false;
       while (!done) done = (await api(`/api/mechanic/import/${id}/commit`, { authorised: true })).done;
-      setCurrent(await poll(id)); setRecordsKey(k => k + 1); go('done');
+      setCurrent(await poll(id)); go('done');
     } catch (e) {
       setCurrent(await poll(id).catch(() => current)); setError((e as Error).message);
     } finally { clearInterval(watch); running.current = false; refresh(); }
@@ -109,7 +108,7 @@ export function ImportWizard({ onBook, onDone }: { onBook: (c: ImportedCustomer,
 
   const undo = (m: any) => {
     if (!window.confirm('Undo this import? Everything it brought in will be removed from Torqued.')) return;
-    run('Undoing…', async () => { await api(`/api/mechanic/import/${m.id}/rollback`, {}); setNotice('The import was undone.'); setRecordsKey(k => k + 1); setStep('start'); await refresh(); });
+    run('Undoing…', async () => { await api(`/api/mechanic/import/${m.id}/rollback`, {}); setNotice('The import was undone.'); setStep('range'); await refresh(); });
   };
   const downloadProblems = () => run('Preparing…', async () => {
     const r = await mechanicFetch(`/api/mechanic/import/${current.id}/problems.csv`);
@@ -128,23 +127,27 @@ export function ImportWizard({ onBook, onDone }: { onBook: (c: ImportedCustomer,
       {notice && <p role="status" className="text-sm font-bold text-emerald-500">{notice}</p>}
       {busy && <p role="status" className="text-sm text-muted">{busy}</p>}
 
-      {step === 'start' && (<>
-        <div className="grid gap-4 md:grid-cols-3">
-          <Card className="p-6 space-y-3">
-            <h3 className="text-lg font-bold text-foreground">MechanicDesk</h3>
-            <p className="text-sm text-muted">Customers, vehicles, jobs, invoices, quotes and stock. About 20 minutes.</p>
-            <Button size="sm" className="bg-torqued-red text-white" onClick={() => go('range')}>Start import</Button>
-          </Card>
-          <Card className="p-6 space-y-3 opacity-60">
-            <h3 className="text-lg font-bold text-foreground">Other system or spreadsheet</h3>
-            <p className="text-sm text-muted">Coming later.</p>
-          </Card>
-          <Card className="p-6 space-y-3">
-            <h3 className="text-lg font-bold text-foreground">Start fresh</h3>
-            <p className="text-sm text-muted">Nothing to bring across? You can import any time.</p>
-            <Button size="sm" variant="outline" className={outline} onClick={() => onDone('profile')}>Set up my workshop</Button>
-          </Card>
+      {step === 'range' && (<>
+        <div className="space-y-1">
+          <h2 className="font-raleway font-bold normal-case tracking-tight text-3xl text-foreground">Bring your whole workshop with you.</h2>
+          <p className="text-muted max-w-xl">Move your customers, cars, job history and stock over from MechanicDesk. Nothing you already have in Torqued gets overwritten.</p>
         </div>
+        <Card className="p-6 space-y-4">
+          <h3 className="text-lg font-bold text-foreground">How much history?</h3>
+          <p className="text-sm text-muted">Customers and vehicles always come across in full. The date range only limits jobs, invoices and quotes.</p>
+          <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Date range">
+            {PRESETS.map(p => <button key={p.id} type="button" role="radio" aria-checked={preset === p.id} onClick={() => { setPreset(p.id); setStart(p.start()); setEnd(''); }}
+              className={`px-4 h-10 rounded-xl text-sm font-bold border ${preset === p.id ? 'bg-torqued-red text-white border-torqued-red' : 'border-border text-foreground'}`}>{p.label}</button>)}
+          </div>
+          {preset === 'custom' && <div className="flex gap-3 flex-wrap text-sm text-foreground">
+            <label className="flex items-center gap-2">From <input type="date" className={inputCls} value={start} onChange={e => setStart(e.target.value)} /></label>
+            <label className="flex items-center gap-2">To <input type="date" className={inputCls} value={end} onChange={e => setEnd(e.target.value)} /></label>
+          </div>}
+          <div className="flex gap-2">
+            <Button variant="outline" className={outline} size="sm" onClick={() => onDone('profile')}>Back</Button>
+            <Button size="sm" className="bg-torqued-red text-white" disabled={!!busy || (preset === 'custom' && !start)} onClick={createImport}>Next</Button>
+          </div>
+        </Card>
         {!!history.length && <Card className="p-6 space-y-3">
           <h3 className="text-lg font-bold text-foreground">Previous imports</h3>
           {history.map(m => (
@@ -158,27 +161,7 @@ export function ImportWizard({ onBook, onDone }: { onBook: (c: ImportedCustomer,
             </div>
           ))}
         </Card>}
-        <div key={recordsKey}><ImportedRecords onBook={onBook} /></div>
       </>)}
-
-      {step === 'range' && (
-        <Card className="p-6 space-y-4">
-          <h3 className="text-lg font-bold text-foreground">How much history?</h3>
-          <p className="text-sm text-muted">Customers and vehicles always come across in full. The date range only limits jobs, invoices and quotes.</p>
-          <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Date range">
-            {PRESETS.map(p => <button key={p.id} type="button" role="radio" aria-checked={preset === p.id} onClick={() => { setPreset(p.id); setStart(p.start()); setEnd(''); }}
-              className={`px-4 h-10 rounded-xl text-sm font-bold border ${preset === p.id ? 'bg-torqued-red text-white border-torqued-red' : 'border-border text-foreground'}`}>{p.label}</button>)}
-          </div>
-          {preset === 'custom' && <div className="flex gap-3 flex-wrap text-sm text-foreground">
-            <label className="flex items-center gap-2">From <input type="date" className={inputCls} value={start} onChange={e => setStart(e.target.value)} /></label>
-            <label className="flex items-center gap-2">To <input type="date" className={inputCls} value={end} onChange={e => setEnd(e.target.value)} /></label>
-          </div>}
-          <div className="flex gap-2">
-            <Button variant="outline" className={outline} size="sm" onClick={() => go('start')}>Back</Button>
-            <Button size="sm" className="bg-torqued-red text-white" disabled={!!busy || (preset === 'custom' && !start)} onClick={createImport}>Next</Button>
-          </div>
-        </Card>
-      )}
 
       {step === 'export' && current && (
         <Card className="p-6 space-y-4">
@@ -319,9 +302,7 @@ export function ImportWizard({ onBook, onDone }: { onBook: (c: ImportedCustomer,
           <p className="text-sm text-foreground">{CATEGORIES.filter(c => current.stats?.counts?.[c]).map(c => `${current.stats.counts[c].toLocaleString()} ${CATEGORY_LABEL[c].toLowerCase()}`).join(' · ')}</p>
           <p className="text-sm text-muted">You can undo this import for 14 days.</p>
           <div className="flex gap-2 flex-wrap">
-            <Button size="sm" className="bg-torqued-red text-white" onClick={() => go('start')}>Look at my records</Button>
-            <Button size="sm" variant="outline" className={outline} onClick={() => onDone('widget')}>Set up online booking</Button>
-            <Button size="sm" variant="outline" className={outline} onClick={() => onDone('profile')}>Invite staff</Button>
+            <Button size="sm" className="bg-torqued-red text-white" onClick={() => onDone('customers')}>See my customers</Button>
             <Button size="sm" variant="outline" className={outline} onClick={() => undo(current)}>Undo this import</Button>
           </div>
         </Card>

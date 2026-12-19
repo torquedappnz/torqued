@@ -1,7 +1,6 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { jsPDF } from 'jspdf';
 import { ImportWizard } from '../components/ImportWizard';
-import { WidgetSettings } from '../components/WidgetSettings';
 import { VehicleHistory } from '../components/ImportedRecords';
 import { AccountPanel } from '../components/AccountPanel';
 import { DecimalInput } from '../components/DecimalInput';
@@ -180,9 +179,6 @@ const escHtml = (v: any) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g,
 function jobSummaryTitle(j: any): string {
   if ((j?.service_ids || []).includes('ppi')) return 'Pre-Purchase Inspection';
   const qi = j?.quote_items || j?.quoteItems;
-  // Booked through the workshop's own website: the services the customer picked.
-  const booked = (qi?.meta?.widget?.services || []).map((x: any) => x?.name).filter(Boolean);
-  if (booked.length) return booked.join(', ');
   const parts: string[] = Array.isArray(qi?.parts) ? qi.parts.filter((p: any) => p?.name).map((p: any) => String(p.name)) : [];
   const text = (parts.join(' ') + ' ' + (qi?.notes || '') + ' ' + (j?.description || '') + ' ' + (j?.services?.join(' ') || '')).toLowerCase();
   if (/pre.?purchase|ppi/.test(text)) return 'Pre-Purchase Inspection';
@@ -776,13 +772,12 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   };
 
   // ── Channels & quote status (shared by diary + Quotes section) ────────────
-  type Channel = 'online' | 'phone' | 'walk_in' | 'manual' | 'website';
+  type Channel = 'online' | 'phone' | 'walk_in' | 'manual';
   const CHANNEL_META: Record<Channel, { label: string; dot: string; block: string }> = {
     online:  { label: 'Online',  dot: 'bg-blue-500',   block: 'bg-blue-500' },
-    phone:   { label: 'Phone',   dot: 'bg-violet-500', block: 'bg-violet-500' },
-    walk_in: { label: 'Walk-in', dot: 'bg-amber-500',  block: 'bg-amber-500' },
-    manual:  { label: 'Manual',  dot: 'bg-slate-500',  block: 'bg-slate-500' },
-    website: { label: 'Website', dot: 'bg-teal-500',   block: 'bg-teal-500' },   // the workshop's own booking widget
+    phone:   { label: 'Workshop', dot: 'bg-amber-500', block: 'bg-amber-500' },
+    walk_in: { label: 'Workshop', dot: 'bg-amber-500', block: 'bg-amber-500' },
+    manual:  { label: 'Workshop', dot: 'bg-amber-500', block: 'bg-amber-500' },
   };
   // Card actions: sentence-case, compact — the Quotes / My Jobs design language.
   type ActTone = 'primary' | 'green' | 'plain' | 'blue' | 'amber' | 'muted';
@@ -1444,7 +1439,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   const [searchQuery, setSearchQuery] = useState('');
   const [billingStartDate, setBillingStartDate] = useState<string | null>(null);
-  const [activeTab, setActiveTab ] = useState(() => ({ '/onboarding/migrate': 'import', '/settings/data/import': 'import', '/settings/booking-widget': 'widget' }[window.location.pathname] || 'dashboard'));
+  const [activeTab, setActiveTab ] = useState(() => ({ '/onboarding/migrate': 'import', '/settings/data/import': 'import' }[window.location.pathname] || 'dashboard'));
   const [historyRego, setHistoryRego] = useState<string | null>(null);
   const [pdfReady, setPdfReady] = useState<{ url: string; filename: string } | null>(null);
   const [jobsSubtab, setJobsSubtab] = useState<'accept' | 'today' | 'upcoming' | 'history' | 'payments' | 'cold'>('accept');
@@ -1491,8 +1486,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setEditCustForm({
       ...CUST_BLANK,
       name: a?.name || c.name || '', email: a?.email || c.email || '', phone: a?.phone || c.phone || '',
-      type: a?.customer_type === 'business' ? 'business' : 'individual',
-      legalName: a?.legal_name || '', company: a?.company || '', nzbn: a?.nzbn || '', address: a?.bill_to_address || '',
+      type: a ? (a.customer_type === 'business' ? 'business' : 'individual') : c.business ? 'business' : 'individual',
+      legalName: a?.legal_name || '', company: a?.company || c.company || '', nzbn: a?.nzbn || '', address: a?.bill_to_address || '',
       hasAccount: !!a || !!c.isNew, terms: a?.payment_terms || 'cash', dueDate: a?.due_date || '',
       creditLimit: a?.credit_limit != null ? String(a.credit_limit) : '', manualTerms: a?.manual_terms || '', autoEmail: a ? a.auto_email_invoice !== false : true,
       autoStatement: a ? a.auto_statement !== false : true,
@@ -1512,7 +1507,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           regos: editCustomer.regos || [],
         } });
       }
-      if (editCustomer.isNew || !(editCustomer.regos?.length || editCustomer.email || editCustomer.phone)) {
+      if (editCustomer.isNew || !(editCustomer.regos?.length || editCustomer.email || editCustomer.phone || editCustomer.importedId)) {
         reloadCustomers(); setEditCustomer(null); return;
       }
       const r = await mechanicFetch('/api/mechanic/update-customer', {
@@ -1523,6 +1518,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           oldEmail: editCustomer.email || undefined,
           oldPhone: editCustomer.phone || undefined,
           oldName: editCustomer.name || undefined,
+          importedId: editCustomer.importedId || undefined,
           name: editCustForm.name || editCustForm.company || editCustForm.legalName, email: editCustForm.email, phone: editCustForm.phone,
         }),
       });
@@ -1637,7 +1633,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   const [showColdQuote, setShowColdQuote] = useState(false);
   const [coldBusy, setColdBusy] = useState(false);
-  const [coldForm, setColdForm] = useState<{ customerName: string; email: string; phone: string; rego: string; make: string; model: string; description: string; date: string; channel: 'phone' | 'walk_in' }>({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '', channel: 'walk_in' });
+  const [coldForm, setColdForm] = useState<{ customerName: string; email: string; phone: string; rego: string; make: string; model: string; description: string; date: string; channel: 'phone' | 'walk_in' }>({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '' });
 
   // OTP / service history access states
   type HistoryAccessState = 'idle' | 'checking' | 'no_account' | 'prior_booking' | 'needs_otp' | 'otp_sent' | 'already_sent' | 'no_email' | 'entering_code' | 'verifying' | 'granted' | 'error';
@@ -1935,8 +1931,6 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     { id: 'calendar', label: 'Calendar', icon: CalendarIcon },
     { id: 'parts', label: 'Parts', icon: Package },
     { id: 'payments', label: 'Payments', icon: CreditCard },
-    { id: 'widget', label: 'Booking widget', icon: ExternalLink },
-    { id: 'import', label: 'Import data', icon: History },
     { id: 'profile', label: 'Profile', icon: User },
   ];
 
@@ -2445,7 +2439,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           {showOnlyDiagnostics && (
             <div className="flex gap-2 shrink-0">
               <Button size="sm" variant="outline" className="text-foreground border-border" onClick={() => { setActiveTab('quotes'); }}>View all quotes</Button>
-              <Button size="sm" className="bg-torqued-red text-white" onClick={() => { setColdForm({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '', channel: 'walk_in' }); setShowColdQuote(true); }}>+ New quote</Button>
+              <Button size="sm" className="bg-torqued-red text-white" onClick={() => { setColdForm({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '' }); setShowColdQuote(true); }}>+ New quote</Button>
             </div>
           )}
         </div>
@@ -2697,7 +2691,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               {profileData.address && (
                 <p className="text-sm text-muted font-medium">{profileData.address}</p>
               )}
-              <p className="text-[10px] text-muted">Square image suggested, 512×512px.</p>
+              <p className="text-[10px] text-muted">Click the square to add your logo (512×512px suggested). It shows on your booking link.</p>
             </div>
             <div className="flex gap-2 w-full sm:w-auto">
               <div className="text-left sm:text-right mr-4">
@@ -2708,6 +2702,14 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               </div>
             </div>
           </div>
+        </Card>
+
+        <Card className="p-6 flex items-center justify-between gap-4 flex-wrap bg-card border-border">
+          <div className="space-y-1">
+            <h3 className="text-xl text-foreground">Import data</h3>
+            <p className="text-sm text-muted">Bring your customers, cars and job history over from MechanicDesk.</p>
+          </div>
+          <Button size="sm" className="bg-torqued-red text-white" onClick={() => setActiveTab('import')}>Import data</Button>
         </Card>
 
         <Card className="p-6 space-y-4 bg-card border-border">
@@ -2760,7 +2762,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <Input label="Contact Phone" value={profileData.phone} placeholder="e.g. 021 234 5678" onChange={(e) => setProfileData({ ...profileData, phone: e.target.value })} />
           </div>
           <div className="space-y-1.5">
-            <label className="text-xs font-bold uppercase text-muted">Workshop bio</label>
+            <label className="text-xs font-bold uppercase text-muted">Workshop description <span className="normal-case font-medium">· shown on your booking link</span></label>
             <textarea
               value={profileData.bio}
               placeholder="Tell customers a bit about your workshop — experience, specialities, what makes you different…"
@@ -3013,7 +3015,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       setJobsSubtab(j.status === 'completed' ? 'history' : (localISO(new Date(j.date)) === localISO(new Date()) ? 'today' : 'upcoming'));
     };
     const newDiaryBooking = (iso?: string) => {
-      setColdForm({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: iso ? `${iso}T09:00` : '', channel: 'phone' });
+      setColdForm({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: iso ? `${iso}T09:00` : '' });
       setShowColdQuote(true);
     };
     const blockClass = (j: any) => cn(CHANNEL_META[channelOf(j)].block, j.status === 'completed' && 'opacity-60');
@@ -3144,7 +3146,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         <div className="space-y-1">
           <h2 className="text-3xl">Workshop Diary</h2>
           <div className="flex items-center gap-3 flex-wrap text-[10px] font-black uppercase tracking-widest text-muted" aria-label="Booking channels">
-            {(['online', 'website', 'phone', 'walk_in'] as const).map(c => (
+            {(['online', 'walk_in'] as const).map(c => (
               <span key={c} className="inline-flex items-center gap-1"><span className={cn('w-2.5 h-2.5 rounded-sm', CHANNEL_META[c].dot)} />{CHANNEL_META[c].label}</span>
             ))}
             <span className="normal-case tracking-normal font-bold">· faded = completed</span>
@@ -3389,7 +3391,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             {dayJobs.length === 0 && (
               <div className="text-center py-8 space-y-3">
                 <p className="text-sm text-muted italic">Nothing booked for this day.</p>
-                <Button size="sm" variant="outline" className="border-border text-foreground" onClick={() => newDiaryBooking(calendarDayDate)}>+ Add a phone or walk-in booking</Button>
+                <Button size="sm" variant="outline" className="border-border text-foreground" onClick={() => newDiaryBooking(calendarDayDate)}>+ Add a booking</Button>
               </div>
             )}
             {dayJobs.map((job: any) => (
@@ -4182,9 +4184,9 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   // quote. Autosaved drafts, saved and emailed quotes all live here; once a quote is
   // paid or booked into the calendar it moves to My Jobs. Filter by how it came in.
   const [quotesFilter, setQuotesFilter] = useState<'open' | 'needs' | 'draft' | 'not_sent' | 'sent' | 'booked' | 'all'>('open');
-  const [quotesChannel, setQuotesChannel] = useState<'all' | 'online' | 'phone' | 'walk_in'>('all');
+  const [quotesChannel, setQuotesChannel] = useState<'all' | 'online' | 'walk_in'>('all');
   const [quoteRowBusy, setQuoteRowBusy] = useState<string | null>(null);
-  const [jobsChannel, setJobsChannel] = useState<'all' | 'online' | 'phone' | 'walk_in'>('all');
+  const [jobsChannel, setJobsChannel] = useState<'all' | 'online' | 'walk_in'>('all');
   const quoteFilterMatch = (f: typeof quotesFilter, st: QuoteStatus, r?: any) =>
     f === 'all' ? true
     : st === 'cancelled' ? f === 'open' && !!r?.quote_items?.meta?.refundOwed   // cancelled with money to refund stays in Open
@@ -4194,8 +4196,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     : f === 'not_sent' ? st === 'not_sent'
     : f === 'sent' ? st === 'sent'
     : st === 'booked' || st === 'paid';
-  const channelMatch = (c: typeof quotesChannel, r: any) => c === 'all' ? true : c === 'walk_in' ? ['walk_in', 'manual'].includes(channelOf(r)) : c === 'online' ? ['online', 'website'].includes(channelOf(r)) : channelOf(r) === c;
-  const newQuote = () => { setColdForm({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '', channel: 'walk_in' }); setShowColdQuote(true); };
+  const channelMatch = (c: typeof quotesChannel, r: any) => c === 'all' ? true : c === 'walk_in' ? ['walk_in', 'phone', 'manual'].includes(channelOf(r)) : channelOf(r) === c;
+  const newQuote = () => { setColdForm({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '' }); setShowColdQuote(true); };
   const renderQuotes = () => {
     const rows = allJobRows.filter(isQuoteRow).sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
     const inChannel = rows.filter((r: any) => channelMatch(quotesChannel, r));
@@ -4227,12 +4229,12 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       finally { setQuoteRowBusy(null); }
     };
     const statusChips: [typeof quotesFilter, string][] = [['open', 'Open'], ['needs', 'Needs a quote'], ['draft', 'Drafts'], ['not_sent', 'Not emailed'], ['sent', 'Emailed'], ['booked', 'Booked → My Jobs'], ['all', 'All']];
-    const channelChips: [typeof quotesChannel, string, string | null][] = [['all', 'All channels', null], ['online', 'Online', CHANNEL_META.online.dot], ['phone', 'Phone', CHANNEL_META.phone.dot], ['walk_in', 'Walk-in', CHANNEL_META.walk_in.dot]];
+    const channelChips: [typeof quotesChannel, string, string | null][] = [['all', 'All channels', null], ['online', 'Online', CHANNEL_META.online.dot], ['walk_in', 'Workshop', CHANNEL_META.walk_in.dot]];
     const when = (d: any) => new Date(d).toLocaleString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
     return (
       <div className="space-y-4 pb-12 font-raleway">
         <div className="flex items-start justify-between gap-3 flex-wrap">
-          <p className="text-sm text-muted max-w-2xl">Every quote — online, phone or walk-in. Drafts save automatically as you type. Once a quote is paid or added to the calendar it moves to My Jobs.</p>
+          <p className="text-sm text-muted max-w-2xl">Every quote, online or made here. Drafts save automatically as you type. Once a quote is paid or added to the calendar it moves to My Jobs.</p>
           <button type="button" className={cn(actCls('primary'), 'shrink-0')} onClick={newQuote}>+ New quote</button>
         </div>
         <div className="flex gap-2 flex-wrap" role="group" aria-label="How the quote came in">
@@ -4339,11 +4341,11 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     };
     const acceptN = incomingJobs.filter(j => !isDiagnosticJob(j)).length;
     const chCount = (c: typeof jobsChannel) => sub === 'accept' ? (c === 'all' || c === 'online' ? acceptN : 0) : inTab(tabSource[sub] || [])(c);
-    const channelChips: [typeof jobsChannel, string, string | null][] = [['all', 'All channels', null], ['online', 'Online', CHANNEL_META.online.dot], ['phone', 'Phone', CHANNEL_META.phone.dot], ['walk_in', 'Walk-in', CHANNEL_META.walk_in.dot]];
+    const channelChips: [typeof jobsChannel, string, string | null][] = [['all', 'All channels', null], ['online', 'Online', CHANNEL_META.online.dot], ['walk_in', 'Workshop', CHANNEL_META.walk_in.dot]];
     const intro: Record<string, string> = {
       accept: 'New online bookings waiting for you to accept.',
       today: "Everything booked in for today, plus anything overdue.",
-      upcoming: 'Booked jobs from tomorrow on — online, phone and walk-in.',
+      upcoming: 'Booked jobs from tomorrow on.',
       payments: 'Jobs with money still to collect. Record cash, EFTPOS, bank transfer or internal payments, or send a Torqued invoice the customer pays online.',
       history: 'Completed jobs.',
     };
@@ -4379,21 +4381,22 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const accountOwing = (accountId: string, exceptRowId?: string) => allJobRows
     .filter((r: any) => r.id !== exceptRowId && r.quote_items?.meta?.billTo?.accountId === accountId && isJobRow(r))
     .reduce((t: number, r: any) => t + paySummary(r).accountBalance, 0);
-  const custDisplayName = (c: any) => c.account?.customer_type === 'business' ? (c.account.company || c.account.legal_name || c.name) : (c.name || c.account?.name || '—');
+  const custDisplayName = (c: any) => c.account?.customer_type === 'business' ? (c.account.company || c.account.legal_name || c.name) : !c.account && c.business && c.company ? c.company : (c.name || c.account?.name || '—');
+  const custMatches = () => {
+    const q = custSearch.toLowerCase().trim(); if (!q) return customers;
+    return customers.filter(c => [c.name, c.company, c.email, c.phone, c.account?.company, c.account?.legal_name, ...(c.regos || [])].join(' ').toLowerCase().includes(q));
+  };
   const renderCustomers = () => (
     <div className="space-y-4 pb-12 max-w-3xl font-raleway">
       <div className="flex items-start justify-between gap-3 flex-wrap">
-        <p className="text-sm text-muted max-w-xl">Everyone who's booked, been quoted, or been added by your workshop — including business, fleet and insurance accounts.</p>
+        <p className="text-sm text-muted max-w-xl">Everyone who's booked, been quoted, been added by your workshop or brought across by an import — including business, fleet and insurance accounts.</p>
         <button type="button" className={cn(actCls('primary'), 'shrink-0')} onClick={() => openEditCustomer({ isNew: true, regos: [] })}>+ Add customer</button>
       </div>
       {!accountsReady && <Card className="p-4 bg-amber-500/5 border-amber-500/40 text-sm text-amber-700 dark:text-amber-400">Customer accounts (bill-to, payment terms, credit limits) need a one-off database update: run <code>072_customer_accounts.sql</code> in Supabase.</Card>}
       <input value={custSearch} onChange={e => setCustSearch(e.target.value)} placeholder="Search name, business, email, phone or rego…"
         className="w-full bg-card border border-border rounded-xl px-4 h-11 text-sm text-foreground focus:outline-none focus:border-torqued-red" />
       {customers.length === 0 && <Card className="p-10 text-center text-muted bg-card border-border">No customers yet.</Card>}
-      {customers.filter(c => {
-        const q = custSearch.toLowerCase().trim(); if (!q) return true;
-        return [c.name, c.email, c.phone, c.account?.company, c.account?.legal_name, ...(c.regos || [])].join(' ').toLowerCase().includes(q);
-      }).map((c, i) => {
+      {custMatches().slice(0, 100).map((c, i) => {
         const a = c.account;
         const owing = a ? (a.balance ?? accountOwing(a.id)) : 0;
         const lim = a?.credit_limit != null ? Number(a.credit_limit) : null;
@@ -4402,10 +4405,15 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-2 flex-wrap">
                 <p className="font-bold text-foreground">{custDisplayName(c)}</p>
-                {a?.customer_type === 'business' && <span className={cn(PILL, 'bg-blue-500/10 text-blue-600 border-blue-500/30')}>Business</span>}
+                {(a ? a.customer_type === 'business' : c.business) && <span className={cn(PILL, 'bg-blue-500/10 text-blue-600 border-blue-500/30')}>Business</span>}
                 {a && a.payment_terms !== 'cash' && <span className={cn(PILL, 'bg-violet-500/10 text-violet-600 border-violet-500/30')}>{a.payment_terms === 'claim' ? 'Insurance / MBI' : 'On account'}</span>}
               </div>
               <p className="text-sm text-muted truncate">{[a?.customer_type === 'business' && c.name ? `Contact: ${c.name}` : null, c.email, c.phone, c.regos?.length ? c.regos.join(', ') : null].filter(Boolean).join(' · ')}</p>
+              {!!c.importedRegos?.length && (
+                <p className="text-xs text-muted flex flex-wrap gap-2">Past history:
+                  {c.importedRegos.map((r: string) => <button key={r} type="button" className="font-bold text-torqued-red" onClick={() => setHistoryRego(r)}>{r}</button>)}
+                </p>
+              )}
               {a && (owing !== 0 || lim != null) && (
                 <p className={cn('text-xs font-semibold', lim != null && owing > lim ? 'text-torqued-red' : 'text-muted')}>
                   {formatCurrency(Math.abs(owing))} {owing < 0 ? 'in credit' : 'owing'}{lim != null ? ` · credit limit ${formatCurrency(lim)}${owing > lim ? ` — over by ${formatCurrency(owing - lim)}` : ''}` : ''}
@@ -4416,13 +4424,15 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               <button type="button" className={actCls('plain')} onClick={() => setCustPanel(c)}>Transactions & credit</button>
               <button type="button" className={actCls('plain')} onClick={() => openEditCustomer(c)}>Edit</button>
               <button type="button" className={actCls('plain')} onClick={() => {
-                setColdForm({ customerName: c.name || '', email: c.email || '', phone: c.phone || '', rego: c.regos?.[0] || '', make: '', model: '', description: '', date: '', channel: 'walk_in' });
+                setColdForm({ customerName: c.name || '', email: c.email || '', phone: c.phone || '', rego: c.regos?.[0] || '', make: '', model: '', description: '', date: '' });
                 setShowColdQuote(true);
               }}>New quote</button>
             </div>
           </Card>
         );
       })}
+
+      {custMatches().length > 100 && <p className="text-sm text-muted">Showing 100 of {custMatches().length.toLocaleString()}. Search to find the rest.</p>}
 
       {editCustomer && (() => {
         const f = editCustForm;
@@ -4880,11 +4890,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       case 'parts': return renderParts();
       case 'profile': return renderProfile();
       case 'calendar': return renderCalendar();
-      case 'widget': return <WidgetSettings onUpgrade={() => setActiveTab('payments')} />;
-      case 'import': return <ImportWizard onDone={to => setActiveTab(to)} onBook={(c, rego) => {
-        setColdForm({ customerName: c.name || '', email: c.email || '', phone: c.phone || '', rego, make: '', model: '', description: '', date: '', channel: 'phone' });
-        setShowColdQuote(true);
-      }} />;
+      case 'import': return <ImportWizard onDone={to => setActiveTab(to)} />;
       default: return renderDashboard();
     }
   };
@@ -5621,7 +5627,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               }}
               className={cn(
                 "w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-all font-semibold text-sm",
-                activeTab === item.id ? "bg-torqued-red text-white" : "text-muted hover:bg-card hover:text-foreground"
+                activeTab === item.id || (activeTab === 'import' && item.id === 'profile') ? "bg-torqued-red text-white" : "text-muted hover:bg-card hover:text-foreground"
               )}
             >
               <item.icon size={18} />
@@ -5672,7 +5678,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         {!portalLoading && <><header className="flex flex-col lg:flex-row lg:justify-between lg:items-center gap-6 mb-8">
           <div>
             <h1 className="text-4xl text-foreground tracking-tighter">
-              {sidebarItems.find(i => i.id === activeTab)?.label}
+              {activeTab === 'import' ? 'Import data' : sidebarItems.find(i => i.id === activeTab)?.label}
             </h1>
             <p className="text-muted font-semibold text-sm">{new Date().toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p>
           </div>
@@ -5773,15 +5779,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           <div role="dialog" aria-modal="true" aria-label="New quote" className="font-raleway w-full max-w-3xl bg-background border border-border rounded-3xl p-6 sm:p-8 space-y-5 max-h-[92vh] overflow-y-auto">
             <div>
               <h3 className="font-raleway font-bold normal-case text-2xl tracking-tight text-foreground">New quote</h3>
-              <p className="text-xs text-muted">Phone booking or walk-in. Add an email to send the quote; without one it's still saved and downloadable as a PDF. If they pay online you receive the full amount — Torqued takes no commission.</p>
+              <p className="text-xs text-muted">Add an email to send the quote; without one it's still saved and downloadable as a PDF. If they pay online you receive the full amount — Torqued takes no commission.</p>
             </div>
-            <div className="flex gap-1 p-1 bg-background border border-border rounded-xl" role="radiogroup" aria-label="How did this customer contact you?">
-              {([['phone', 'Phone booking'], ['walk_in', 'Walk-in']] as const).map(([v, l]) => (
-                <button key={v} type="button" role="radio" aria-checked={coldForm.channel === v} onClick={() => setColdForm(c => ({ ...c, channel: v }))}
-                  className={cn('flex-1 h-9 rounded-lg text-xs font-black uppercase tracking-wider transition-all', coldForm.channel === v ? 'bg-torqued-red text-white' : 'text-muted hover:text-foreground')}>{l}</button>
-              ))}
-            </div>
-
             {/* Search existing customers (name / phone / rego) */}
             <div className="space-y-1">
               <input value={custSearch} onChange={e => setCustSearch(e.target.value)} placeholder="Search existing customer by name, phone or rego…"
@@ -5962,7 +5961,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     id: d.bookingId, mechanic_id: user!.id, vehicle_rego: coldForm.rego || null, customer_name: coldForm.customerName,
                     email: coldForm.email || null, customer_phone: coldForm.phone || null, service_ids: [], status: 'booked', payment_status: 'pending',
                     date: coldForm.date || null, description: coldForm.description || null, is_cold_quote: true, total_price: 0,
-                    quote_items: { meta: { channel: coldForm.channel } }, created_at: new Date().toISOString(),
+                    quote_items: { meta: { channel: 'walk_in' } }, created_at: new Date().toISOString(),
                     vehicle_label: [coldForm.make, coldForm.model].filter(Boolean).join(' ') || coldForm.rego || '',
                   };
                   const newRow = d.row ? { ...fallbackRow, ...d.row, vehicle_label: fallbackRow.vehicle_label, vehicle_make: coldForm.make || null, vehicle_model: coldForm.model || null } : fallbackRow;
@@ -6431,7 +6430,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   <p className="text-sm text-muted truncate">{[c.phone, c.email, ...(c.regos || [])].filter(Boolean).join(' · ')}</p>
                 </div>
                 <div className="flex gap-2 shrink-0 flex-wrap justify-end">
-                  <Button size="sm" variant="outline" className="border-border text-foreground" onClick={() => { setCustPanel(null); setColdForm({ customerName: c.name || '', email: c.email || '', phone: c.phone || '', rego: c.regos?.[0] || '', make: '', model: '', description: '', date: '', channel: 'phone' }); setShowColdQuote(true); }}>New quote</Button>
+                  <Button size="sm" variant="outline" className="border-border text-foreground" onClick={() => { setCustPanel(null); setColdForm({ customerName: c.name || '', email: c.email || '', phone: c.phone || '', rego: c.regos?.[0] || '', make: '', model: '', description: '', date: '' }); setShowColdQuote(true); }}>New quote</Button>
                   <button onClick={() => setCustPanel(null)} aria-label="Close" className="w-9 h-9 rounded-xl hover:bg-card flex items-center justify-center text-muted hover:text-foreground"><X size={20} /></button>
                 </div>
               </div>

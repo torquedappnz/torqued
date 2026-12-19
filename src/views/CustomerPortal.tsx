@@ -678,7 +678,8 @@ function mapMechanicRecord(m: any): Mechanic {
   return {
     id: m.id,
     name: m.name || 'Workshop',
-    logo: `https://ui-avatars.com/api/?name=${encodeURIComponent(m.name || 'W')}&background=FF1800&color=fff&bold=true`,
+    logo: m.profile_photo_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(m.name || 'W')}&background=FF1800&color=fff&bold=true`,
+    bio: m.bio || '',
     suburb: m.address ? String(m.address).split(',').slice(-1)[0].trim() : 'NZ',
     address: m.address || undefined,
     mapsUrl: m.latitude && m.longitude
@@ -7132,7 +7133,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <div className="bg-card border border-border rounded-3xl overflow-hidden shadow-xl">
               <div className="h-28 bg-gradient-to-br from-torqued-red/20 to-background" />
               <div className="px-7 pb-7 -mt-12 space-y-5">
-                <img src={directBookProfile.logo} alt={directBookProfile.name} className="w-20 h-20 rounded-2xl object-cover ring-4 ring-card shadow-lg" />
+                <img src={directBookProfile.logo} alt={directBookProfile.name} className="w-20 h-20 rounded-2xl object-contain bg-white ring-4 ring-card shadow-lg" />
                 <div className="space-y-1">
                   <h2 className="text-2xl font-black tracking-tight">{directBookProfile.name}</h2>
                   {directBookProfile.address && (
@@ -7144,10 +7145,13 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     <span className="text-xs text-muted">({directBookProfile.reviews} reviews)</span>
                   </div>
                 </div>
+                {directBookProfile.bio && (
+                  <p className="text-sm text-foreground leading-relaxed whitespace-pre-line break-words border-t border-border pt-4">{directBookProfile.bio}</p>
+                )}
                 <p className="text-xs text-muted leading-relaxed border-t border-border pt-4">
                   You've been invited to book directly with <span className="text-foreground font-semibold">{directBookProfile.name}</span>. Your quote and job will go straight to this workshop — no need to choose from a list.
                 </p>
-                <Button fullWidth size="lg" className="bg-torqued-red text-white h-14 rounded-2xl shadow-xl shadow-torqued-red/10" onClick={() => setDirectBookConfirmed(true)}>
+                <Button fullWidth size="lg" className="bg-torqued-red text-white !h-auto min-h-14 !whitespace-normal !text-base leading-snug rounded-2xl shadow-xl shadow-torqued-red/10" onClick={() => setDirectBookConfirmed(true)}>
                   Book with {directBookProfile.name} →
                 </Button>
                 <button

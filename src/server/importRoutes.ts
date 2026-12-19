@@ -105,7 +105,7 @@ export function importRoutes(app: express.Express, { getSupabaseAdmin, sendEmail
     m.range_start ? `5. In “Export from Date”, enter <strong>${esc(nzDay(m.range_start))}</strong>.` : '5. Leave “Export from Date” empty to get everything.',
     '6. Enter your MechanicDesk password and click Export.',
     '7. When MechanicDesk emails you, download the files from “Current Export Request”. They’re deleted after 30 days.',
-    '8. Back in Torqued, go to Import and drop the files (or the whole zip) in.',
+    '8. Back in Torqued, go to Profile → Import data and drop the files (or the whole zip) in.',
   ];
 
   // ── Upload ──
@@ -265,7 +265,7 @@ export function importRoutes(app: express.Express, { getSupabaseAdmin, sendEmail
         const counts = m.stats?.counts || {};
         await sendEmail(who.email, 'Your MechanicDesk import is finished', 'Your data is in Torqued', [
           `${counts.customers || 0} customers, ${counts.vehicles || 0} vehicles, ${counts.jobs || 0} jobs and ${counts.invoices || 0} invoices were imported.`,
-          `If something looks wrong, you can undo the whole import from the Import page for ${UNDO_DAYS} days.`,
+          `If something looks wrong, you can undo the whole import from Profile → Import data for ${UNDO_DAYS} days.`,
         ]).catch(e => console.warn('[import] completion email failed:', e.message));
       }
       res.json({ done });
@@ -345,23 +345,6 @@ export function importRoutes(app: express.Express, { getSupabaseAdmin, sendEmail
   }));
 
   // ── Imported records ──
-  app.get('/api/mechanic/records', route('records', async (req, res) => {
-    const w = workshopId(req);
-    const q = String(req.query.q || '').replace(/[^\p{L}\p{N} @.+-]/gu, '').trim().slice(0, 60);
-    const plate = q.replace(/[^a-z0-9]/gi, '').toUpperCase();
-    let found = db().from('workshop_customers').select('*').eq('workshop_id', w).order('name').limit(30);
-    const owners = plate.length >= 3 ? must<any[]>(await db().from('workshop_vehicles').select('customer_id').eq('workshop_id', w).ilike('rego', `%${plate}%`).limit(30)).map(v => v.customer_id).filter(Boolean) : [];
-    if (q) {
-      const digits = q.replace(/\D/g, '').replace(/^0/, '');
-      found = found.or([`name.ilike."%${q}%"`, `company.ilike."%${q}%"`, `email.ilike."%${q}%"`, ...(digits.length >= 5 ? [`phone.ilike."%${digits}%"`] : []),
-        ...(owners.length ? [`id.in.(${owners.join(',')})`] : [])].join(','));
-    }
-    const customers = must<any[]>(await found);
-    const vehicles = customers.length ? must<any[]>(await db().from('workshop_vehicles').select('*').eq('workshop_id', w).in('customer_id', customers.map(c => c.id))) : [];
-    const loose = plate.length >= 3 ? must<any[]>(await db().from('workshop_vehicles').select('*').eq('workshop_id', w).is('customer_id', null).ilike('rego', `%${plate}%`).limit(10)) : [];
-    res.json({ customers: customers.map(c => ({ ...c, vehicles: vehicles.filter(v => v.customer_id === c.id) })), unowned: loose });
-  }));
-
   app.get('/api/mechanic/records/vehicle', route('records', async (req, res) => {
     const w = workshopId(req);
     const plate = String(req.query.rego || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
@@ -377,22 +360,6 @@ export function importRoutes(app: express.Express, { getSupabaseAdmin, sendEmail
       ...quotes.map(q => ({ type: 'Quote', number: q.number, date: q.issued_on, description: q.description, status: q.status, odometer: null, total_cents: q.total_cents, lines: [] })),
     ].sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
     res.json({ vehicle: vehicles[0] || null, history });
-  }));
-
-  app.post('/api/mechanic/records/customer', route('records', async (req, res) => {
-    const b = req.body || {};
-    const patch: Record<string, any> = {};
-    if (['individual', 'business'].includes(b.account_type)) patch.account_type = b.account_type;
-    if (typeof b.on_account === 'boolean') patch.on_account = b.on_account;
-    if (b.default_discount_pct !== undefined) {
-      const pct = b.default_discount_pct === '' || b.default_discount_pct === null ? null : Number(b.default_discount_pct);
-      if (pct !== null && !(pct >= 0 && pct <= 100)) throw new Refused(400, 'A discount is between 0 and 100%.');
-      patch.default_discount_pct = pct;
-    }
-    if (!Object.keys(patch).length) throw new Refused(400, 'Nothing to change.');
-    const saved = must<any[]>(await db().from('workshop_customers').update(patch).eq('workshop_id', workshopId(req)).eq('id', String(b.id)).select('id'));
-    if (!saved.length) throw new Refused(404, 'Customer not found.');
-    res.json({ success: true });
   }));
 
   // ── Daily: reminders, and deleting uploads 30 days after an import ──
