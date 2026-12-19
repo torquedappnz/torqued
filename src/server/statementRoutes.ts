@@ -31,15 +31,21 @@ async function every(query: () => any): Promise<any[]> {
   }
 }
 
-/** 'billed' to this account, the account holder's 'own' phone or walk-in job, or null. */
-function relation(account: any, row: any): 'billed' | 'own' | null {
+/** This account's part in a job: what of it they're billed, and which payments on it are theirs.
+ *  A job billed to someone else (an insurer, a business) leaves its contact only any excess. */
+function shareOf(account: any, row: any, summarise: Deps['paymentSummary']): { amount: number; payments: any[] } | null {
   if (['cancelled', 'declined'].includes(row.status)) return null;
-  const meta = row.quote_items?.meta || {};
-  if (meta.billTo) return meta.billTo.accountId === account.id ? 'billed' : null;
-  if (!row.is_cold_quote) return null;
+  const billTo = row.quote_items?.meta?.billTo;
   const email = String(account.email || '').toLowerCase().trim();
   const phone = digits(account.phone);
-  return (!!email && String(row.email || '').toLowerCase().trim() === email) || (phone.length >= 7 && digits(row.customer_phone) === phone) ? 'own' : null;
+  const contact = !!row.is_cold_quote
+    && ((!!email && String(row.email || '').toLowerCase().trim() === email) || (phone.length >= 7 && digits(row.customer_phone) === phone));
+  const billed = !!billTo && billTo.accountId === account.id;
+  if (!billed && !contact) return null;
+  const s = summarise(row);
+  if (!billTo) return { amount: s.total, payments: s.payments };
+  const theirs = (billed ? s.accountShare : 0) + (contact ? s.total - s.accountShare : 0);
+  return { amount: Math.round(theirs * 100) / 100, payments: s.payments.filter((p: any) => p.payer === 'account' ? billed : contact) };
 }
 
 /** The jobs this account owes for: jobs billed to it, and the business's own phone and walk-in jobs. */
@@ -47,15 +53,12 @@ export function chargesFor(account: any, bookings: any[], summarise: Deps['payme
   const out: Charge[] = [];
   for (const row of bookings) {
     const meta = row.quote_items?.meta || {};
-    const kind = relation(account, row);
-    if (!kind) continue;
+    const share = shareOf(account, row, summarise);
+    if (!share || !(share.amount > 0)) continue;
     if (!meta.invoicedAt && row.status !== 'completed') continue;   // a quote isn't a debt
-    const billed = kind === 'billed';
-    const s = summarise(row);
-    const amount = billed ? s.accountShare : s.total;
-    if (!(amount > 0)) continue;
+    const amount = share.amount;
     const chargedOn = nzDateOf(String(meta.invoicedAt || row.completed_at || row.date || row.created_at));
-    const payments = s.payments.filter((p: any) => !billed || p.payer === 'account')
+    const payments = share.payments
       .map((p: any) => ({ date: nzDateOf(String(p.at || chargedOn)), amount: Number(p.amount) || 0, method: String(p.method || 'payment') }));
     // Paid online before payments were itemised.
     if (row.payment_status === 'confirmed' && meta.paidVia !== 'ledger') payments.splice(0, payments.length, { date: chargedOn, amount, method: 'online' });
@@ -74,10 +77,8 @@ export function accountPosition(account: any, bookings: any[], credits: any[], s
   const held = creditsFrom(credits).reduce((t, c) => t + cents(c.amount), 0);
   let paid = held;
   for (const row of bookings) {
-    const kind = relation(account, row);
-    if (!kind) continue;
     // Deposits on open quotes count as money received, though nothing is owed on them yet.
-    paid += summarise(row).payments.filter((p: any) => kind === 'own' || p.payer === 'account').reduce((t: number, p: any) => t + cents(Number(p.amount) || 0), 0);
+    paid += (shareOf(account, row, summarise)?.payments ?? []).reduce((t: number, p: any) => t + cents(Number(p.amount) || 0), 0);
   }
   const owed = chargesFor(account, bookings, summarise).reduce((t, c) => t + cents(c.amount) - c.payments.reduce((x, p) => x + cents(p.amount), 0), 0);
   return { paid: paid / 100, balance: (owed - held) / 100 };

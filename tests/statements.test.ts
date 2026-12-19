@@ -85,3 +85,18 @@ test('credit on the account pays the oldest invoices first and can leave it in c
   assert.deepEqual(over.outstanding, []);
   assert.equal(worthSending(over), true);
 });
+
+test('a job billed to an account leaves its driver only the excess', () => {
+  const account = { id: 'acc', email: 'accounts@example.test', payment_terms: 'month_20th' };
+  const driver = { id: 'drv', email: 'driver@example.test', payment_terms: 'cash' };
+  const summary = (r: any) => ({ total: 822, accountShare: r.share, payments: r.quote_items.meta.payments || [] });
+  const job = (share: number, payments: any[] = []) => [{ id: 'j1', status: 'completed', completed_at: '2026-12-10T02:00:00Z', is_cold_quote: true, email: 'driver@example.test', share,
+    quote_items: { meta: { billTo: { accountId: 'acc' }, payments } } }];
+  assert.deepEqual(chargesFor(driver, job(822), summary), [], 'billed in full: the driver owes nothing');
+  assert.equal(chargesFor(account, job(822), summary)[0].amount, 822);
+  const split = job(700, [{ amount: 122, payer: 'customer', at: '2026-12-11T00:00:00Z' }, { amount: 50, payer: 'account', at: '2026-12-11T00:00:00Z' }]);
+  const [excess] = chargesFor(driver, split, summary);
+  assert.equal(excess.amount, 122);
+  assert.deepEqual(excess.payments.map(p => p.amount), [122]);
+  assert.deepEqual(chargesFor(account, split, summary)[0].payments.map(p => p.amount), [50]);
+});

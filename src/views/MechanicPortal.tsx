@@ -990,6 +990,19 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (c?.phone && ph && ph === digitsOnly(c.phone)) return true;
     return !c?.email && !c?.phone && !!c?.name && r.customer_name === c.name;
   });
+  // A job can be billed to someone else (an insurer, a business). Its contact then owes only
+  // any excess, and the account's payments on it aren't theirs.
+  const billedElsewhere = (r: any, c: any) => { const bt = r?.quote_items?.meta?.billTo; return !!bt && bt.accountId !== c?.account?.id; };
+  const owedBy = (r: any, c: any) => {
+    if (['cancelled', 'declined'].includes(r.status)) return 0;
+    const ps = paySummary(r);
+    if (!ps.billTo) return ps.balance;
+    if (billedElsewhere(r, c)) return ps.customerBalance;
+    const contact = !!c?.email && String(r.email || '').toLowerCase().trim() === String(c.email).toLowerCase().trim();
+    return ps.accountBalance + (contact ? ps.customerBalance : 0);
+  };
+  const paidBy = (tx: any[], c: any) => tx.filter((t: any) => !t.voided && !(t.payer === 'account' && billedElsewhere(t.row, c)))
+    .reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
   // Every money movement for a set of bookings, newest first.
   const transactionsFor = (rows: any[]) => rows.flatMap((r: any) => {
     const ps = paySummary(r);
@@ -6026,7 +6039,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           const cust = row ? customerForRow(row) : null;
           const custRows = cust ? rowsForCustomer(cust) : [];
           const custTx = transactionsFor(custRows);
-          const custPaid = custTx.filter((t: any) => !t.voided).reduce((t2: number, x: any) => t2 + (Number(x.amount) || 0), 0);
+          const custPaid = paidBy(custTx, cust);
           const draftText = qDraftState.status === 'saving' ? 'Saving draft…'
             : qDraftState.status === 'saved' ? `Draft saved ${qDraftState.at ? new Date(qDraftState.at).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' }) : ''}`
             : qDraftState.status === 'error' ? 'Autosave failed — your changes are still here'
@@ -6389,8 +6402,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         const c = custPanel.account ? custPanel : { ...custPanel, account: customers.find(x => x.account && same(x))?.account };
         const rows = rowsForCustomer(c).sort((x: any, y: any) => new Date(y.created_at || 0).getTime() - new Date(x.created_at || 0).getTime());
         const tx = transactionsFor(rows);
-        const paidTotal = tx.filter((t: any) => !t.voided).reduce((t2: number, x: any) => t2 + (Number(x.amount) || 0), 0);
-        const owing = rows.filter(isJobRow).reduce((t: number, r: any) => t + paySummary(r).balance, 0);
+        const paidTotal = paidBy(tx, c);
+        const owing = rows.filter(isJobRow).reduce((t: number, r: any) => t + owedBy(r, c), 0);
         return (
           <div className="fixed inset-0 z-[150] flex bg-black/70 backdrop-blur-sm p-0 sm:p-4 lg:p-8" onClick={() => setCustPanel(null)}>
             <div role="dialog" aria-modal="true" aria-label="Customer transactions" onClick={e => e.stopPropagation()}
@@ -6425,7 +6438,9 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         </div>
                         <div className="text-sm tabular-nums text-right">
                           <p className="font-bold">{ps.total > 0 ? formatCurrency(ps.total) : '—'}</p>
-                          <p className="text-xs text-muted">Paid {formatCurrency(ps.paid)}{ps.balance > 0 && ps.total > 0 ? ` · owes ${formatCurrency(ps.balance)}` : ''}</p>
+                          <p className="text-xs text-muted">
+                            {billedElsewhere(r, c) ? `Billed to ${billToWho(ps.billTo)}` : `Paid ${formatCurrency(ps.paid)}`}{owedBy(r, c) > 0 && ps.total > 0 ? ` · owes ${formatCurrency(owedBy(r, c))}` : ''}
+                          </p>
                         </div>
                         <div className="flex gap-2">
                           {r.is_cold_quote && ps.balance > 0 && <Button size="sm" variant="outline" className="border-border text-foreground" onClick={() => openPayModal(r)}>Add payment</Button>}
