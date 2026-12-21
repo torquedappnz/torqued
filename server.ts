@@ -9,7 +9,8 @@ import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { importRoutes } from './src/server/importRoutes.js';
-import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink } from './src/lib/documents.js';
+import { jobForInspection, linkInspections } from './src/server/ppiJobs.js';
+import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink, BOOK_HEADING } from './src/lib/documents.js';
 import { every } from './src/server/shared.js';
 import { mergeImported } from './src/lib/migration/merge.js';
 import { phone as nzPhone } from './src/lib/migration/normalise.js';
@@ -1887,6 +1888,7 @@ app.get('/api/mechanic/jobs', async (req, res) => {
     if (!mechanicId) return res.status(400).json({ error: 'mechanicId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.json({ jobs: [] });
+    await linkInspections(supabase, mechanicId, mergeQuoteMeta).catch(e => console.warn('[ppi] link failed:', e.message));
     const { data, error } = await supabase
       .from('bookings')
       .select('*')
@@ -3933,7 +3935,6 @@ async function buildBookingPdf(supabase: any, row: any, o: { invoice: boolean; i
       payment.push(['Due', o.dueDate ? day(o.dueDate) : billTo?.terms === 'claim' ? 'Per claim' : 'On receipt']);
       if (billTo?.termsLabel) payment.push(['Terms', billTo.termsLabel]);
       if (billTo?.manualTerms) payment.push(['Conditions', billTo.manualTerms]);
-      if (!billTo) payment.push(['Pay online', quoteLink(row.id)]);
     }
   }
 
@@ -3945,10 +3946,18 @@ async function buildBookingPdf(supabase: any, row: any, o: { invoice: boolean; i
     notes.push({ title: 'Cancellation policy', text: `Cancel at least ${hours} hours before drop-off for a full refund. Later cancellations are refunded ${refund}%.` });
   }
 
-  const [logo, qr] = await Promise.all([
+  // A quote's code pays and books that quote. An invoice carries a pay code only while this
+  // customer owes something on it (a bill-to account pays the workshop directly).
+  const owing = o.invoice && !billTo && due > 0.005 && row.status !== 'cancelled';
+  const [logo, payQr, bookQr] = await Promise.all([
     workshopLogo(mech?.profile_photo_url),
-    pdfImage(qrImageUrl(o.invoice ? bookingLink(row.mechanic_id) : quoteLink(row.id))),
+    !o.invoice || owing ? pdfImage(qrImageUrl(quoteLink(row.id))) : Promise.resolve(null),
+    o.invoice ? pdfImage(qrImageUrl(bookingLink(row.mechanic_id))) : Promise.resolve(null),
   ]);
+  const codes = o.invoice
+    ? [...(owing ? [{ heading: 'Scan to pay', image: payQr, text: `Pay the ${money(due)} owing online.` }] : []),
+       { heading: BOOK_HEADING, image: bookQr, text: `Scan to book your next visit with ${mech?.name || 'your workshop'}.` }]
+    : [{ heading: BOOK_HEADING, image: payQr, text: 'Scan to pay and book this quote as it is.' }];
   const doc = renderDocument(new jsPDF({ unit: 'mm', format: 'a4', compress: true }), {
     title: o.invoice ? 'TAX INVOICE' : 'SERVICE QUOTE',
     meta: o.invoice
@@ -3963,7 +3972,7 @@ async function buildBookingPdf(supabase: any, row: any, o: { invoice: boolean; i
     stamp: o.invoice && settled ? 'PAID IN FULL' : null,
     details: [{ title: o.invoice ? 'BOOKING & PAYMENT' : 'BOOKING', rows: payment }],
     notes,
-    qr: { image: qr, text: o.invoice ? `Scan to book your next visit with ${mech?.name || 'your workshop'}.` : 'Scan the QR code to accept this quote and book instantly.' },
+    codes,
     footer: `${o.invoice ? 'Tax invoice' : 'Quote'} issued via Torqued. Prices include 15% GST.`,
   });
   return Buffer.from(doc.output('arraybuffer'));
@@ -4005,7 +4014,7 @@ async function sendTaxInvoice(supabase: any, row: any, opts: { email: boolean })
           from: MAIL_FROM(),
           to, replyTo: mech?.email || undefined,
           subject: `Invoice ${invoiceNo} from ${mech?.name || 'your workshop'}`,
-          html: accountInvoiceEmailHtml({ name: snap?.name || snap?.company || ctx.custName, mechanicName: mech?.name || '', vehicleLabel: ctx.vehicleLabel, invoiceNo, amountDue: billTo ? s.accountBalance : s.balance, dueDate, termsLabel: [snap?.reference ? `Claim / PO ${snap.reference}` : '', snap?.termsLabel || ''].filter(Boolean).join(' · '), bookingId: row.id, payOnline: !billTo }),
+          html: accountInvoiceEmailHtml({ name: snap?.name || snap?.company || ctx.custName, mechanicName: mech?.name || '', vehicleLabel: ctx.vehicleLabel, invoiceNo, amountDue: billTo ? s.accountBalance : s.balance, dueDate, termsLabel: [snap?.reference ? `Claim / PO ${snap.reference}` : '', snap?.termsLabel || ''].filter(Boolean).join(' · '), bookingId: row.id, payOnline: !billTo && s.balance > 0 }),
           attachments: [{ filename: `${invoiceNo}.pdf`, content: pdf, contentType: 'application/pdf' }],
         });
         emailed = true; sentTo = to;
@@ -8073,7 +8082,7 @@ app.post('/api/mechanic/ppi', async (req, res) => {
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
     const payload: Record<string, any> = {
       mechanic_id: mechanicId,
-      booking_id: bookingId || null,
+      booking_id: /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(String(bookingId || '')) ? bookingId : null,
       rego: rego ? String(rego).toUpperCase().trim() : null,
       make: make || null, model: model || null, submodel: submodel || null, engine: engine || null,
       customer_name: customerName || null, customer_email: customerEmail || null,
@@ -8135,10 +8144,34 @@ ${emailPara(pdfBase64 ? 'See the attached PDF for the full itemised inspection r
       } catch (emailErr) { console.warn('[ppi] email error:', emailErr); }
     }
 
-    res.json({ success: true, ppi: data });
+    let jobId: string | null = null;
+    if (complete && data?.rego) {
+      try { jobId = await jobForInspection(supabase, data, mergeQuoteMeta, bookingId ? String(bookingId) : undefined); }
+      catch (e) { console.warn('[ppi] job failed:', (e as Error).message); }
+    }
+    res.json({ success: true, ppi: data, jobId });
   } catch (err) {
     console.error('[mechanic/ppi]', err);
     res.status(500).json({ error: 'Could not save inspection' });
+  }
+});
+
+// GET /api/mechanic/ppi-report?bookingId= — the saved inspection behind one of this workshop's jobs.
+app.get('/api/mechanic/ppi-report', async (req, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const mechanicId = (req as any).mechanicId;
+    const row = await loadOwnedBooking(supabase, String(req.query.bookingId || ''), mechanicId);
+    if (!row) return res.status(404).json({ error: 'Job not found' });
+    const mine = () => supabase.from('ppi_inspections').select('*').eq('mechanic_id', mechanicId).eq('status', 'completed');
+    const id = row.quote_items?.meta?.ppiId;
+    const { data, error } = id ? await mine().eq('id', id).limit(1) : await mine().eq('rego', row.vehicle_rego).order('completed_at', { ascending: false }).limit(1);
+    if (error) throw new Error(error.message);
+    res.json({ ppi: data?.[0] || null });
+  } catch (err) {
+    console.error('[mechanic/ppi-report]', err);
+    res.status(500).json({ error: 'Could not load the report' });
   }
 });
 

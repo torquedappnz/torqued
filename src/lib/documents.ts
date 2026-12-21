@@ -19,10 +19,11 @@ export interface DocumentInput {
   stamp?: string | null;
   details?: { title: string; rows: [string, string][] }[];
   notes?: { title: string; text: string }[];
-  qr?: { image: string | null; text: string } | null;
+  codes?: { heading: string; image: string | null; text: string }[];   // at most two, side by side
   footer: string;
 }
 
+export const BOOK_HEADING = 'Book on your own terms with Torqued';
 export const money = (n: number) => `${n < 0 ? '-' : ''}$${Math.abs(Number(n) || 0).toLocaleString('en-NZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const qrImageUrl = (link: string) => `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(link)}`;
 export const bookingLink = (mechanicId: string) => `https://torqued.site/customer?book=${encodeURIComponent(mechanicId)}`;
@@ -154,12 +155,20 @@ export function renderDocument(doc: jsPDF, d: DocumentInput): jsPDF {
     for (const line of wrap(note.text.trim(), 178)) { room(4.6); font('normal', 9, [70, 70, 70]); doc.text(line, 15, y); y += 4.6; }
   }
 
-  if (d.qr) {
+  const codes = (d.codes || []).slice(0, 2);
+  if (codes.length) {
     room(42); y += 6; rule(y); y += 5;
-    if (d.qr.image) { try { doc.addImage(d.qr.image, 'PNG', 15, y, 30, 30, undefined, 'FAST'); } catch { /* text still says where to go */ } }
-    const x = d.qr.image ? 50 : 15;
-    font('bold', 11); doc.text('Book on your own terms with Torqued', x, y + 11);
-    font('normal', 9, GREY); doc.text(wrap(d.qr.text, 195 - x), x, y + 17);
+    const width = codes.length > 1 ? 90 : 180;
+    codes.forEach((code, i) => {
+      const left = 15 + i * width;
+      if (code.image) { try { doc.addImage(code.image, 'PNG', left, y, 30, 30, undefined, 'FAST'); } catch { /* text still says where to go */ } }
+      const x = left + (code.image ? 34 : 0), room_ = left + width - x - (codes.length > 1 ? 3 : 0);
+      font('bold', codes.length > 1 ? 10 : 11);
+      const title = wrap(code.heading, room_);
+      doc.text(title, x, y + 9);
+      font('normal', 9, GREY);
+      doc.text(wrap(code.text, room_), x, y + 9 + title.length * 5 + 1);
+    });
   }
 
   const pages = doc.getNumberOfPages();

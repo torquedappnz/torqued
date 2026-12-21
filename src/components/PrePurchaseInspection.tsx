@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import jsPDF from 'jspdf';
+import { renderPpiReport } from '../lib/ppiReport';
 import { Card } from './Card';
 import { Button } from './Button';
 import { cn } from '../utils';
@@ -70,7 +71,13 @@ export const PrePurchaseInspection: React.FC<{
   initialCustomerName?: string;
   initialCustomerEmail?: string;
   initialMileage?: string;
-}> = ({ mechanicId, workshopName, workshopAddress, initialRego, initialCustomerName, initialCustomerEmail, initialMileage }) => {
+  logo?: string;
+  bookingId?: string;               // the booked job this inspection is for, if any
+  onInvoice?: (jobId: string) => void;
+  onCompleted?: () => void;
+}> = ({ mechanicId, workshopName, workshopAddress, initialRego, initialCustomerName, initialCustomerEmail, initialMileage, logo, bookingId, onInvoice, onCompleted }) => {
+  // Saving again updates the same inspection instead of adding a copy.
+  const [saved, setSaved] = useState<{ rego: string; id?: string; jobId?: string }>({ rego: '' });
   const [rego, setRego] = useState(initialRego || '');
   const [vehicle, setVehicle] = useState<{ make?: string; model?: string; submodel?: string; engine?: string; year?: number } | null>(null);
   const [looking, setLooking] = useState(false);
@@ -125,13 +132,6 @@ export const PrePurchaseInspection: React.FC<{
     noteType: (noteTypes[`${g.category}::${item}`] || 'note') as NoteType,
   })));
 
-  // Report text for the RECOMMENDATIONS block: whatever the inspector typed, plus
-  // every item note they categorised as a Recommendation (any status, incl. Pass).
-  const recommendationsText = () => {
-    const itemRecs = buildChecklist().filter(c => c.note.trim() && c.noteType === 'recommendation').map(c => `• ${c.item}: ${c.note.trim()}`);
-    return [recommendations.trim(), ...itemRecs].filter(Boolean).join('\n');
-  };
-
   // Draft the inspector's comments from the ticked results and notes (AI).
   const markedCount = Object.values(statuses).filter(s => s && s !== 'na').length;
   const draftComments = async () => {
@@ -149,142 +149,44 @@ export const PrePurchaseInspection: React.FC<{
     finally { setDrafting(false); }
   };
 
+  const report = async () => renderPpiReport(new jsPDF({ unit: 'mm', format: 'a4', compress: true }), {
+    workshop: workshopName || 'Torqued Workshop', address: workshopAddress,
+    logo: (logo ? await fetchDataUrl(logo) : null) || await fetchDataUrl('/torqued-logo.png'),
+    customerName: custName, customerEmail: custEmail,
+    vehicle: [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(' '), rego, mileage,
+    checklist: buildChecklist(), comments, recommendations,
+  });
+
   const save = async (complete: boolean) => {
     if (!mechanicId) return;
     if (complete && !mileage.trim()) { setMileageRequired(true); setSavedMsg('Please enter the odometer reading before completing.'); return; }
     setMileageRequired(false); setSaving(true); setSavedMsg(null);
     let pdfBase64: string | null = null;
     if (complete) {
-      try {
-        const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-        const logo = await fetchDataUrl('/torqued-logo.png');
-        const ref = `PPI-${Date.now().toString(36).toUpperCase().slice(-8)}`;
-        if (logo) doc.addImage(logo, 'PNG', 15, 8, 52, 17.4);
-        doc.setFillColor(255, 24, 0); doc.rect(0, 30, 210, 2, 'F');
-        doc.setTextColor(21, 4, 2); doc.setFont('Helvetica', 'bold'); doc.setFontSize(11);
-        doc.text('PRE-PURCHASE INSPECTION', 195, 16, { align: 'right' });
-        doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(80, 80, 80);
-        doc.text(`Ref #${ref}`, 195, 22, { align: 'right' });
-        doc.text(new Date().toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' }), 195, 27, { align: 'right' });
-        doc.setTextColor(21, 4, 2); doc.setFontSize(9.5);
-        doc.setFont('Helvetica', 'bold'); doc.text('WORKSHOP', 15, 44);
-        doc.setFont('Helvetica', 'normal'); doc.text(workshopName || 'Torqued Workshop', 15, 50);
-        if (workshopAddress) doc.splitTextToSize(workshopAddress, 90).forEach((l: string, i: number) => doc.text(l, 15, 55 + i * 5));
-        doc.setFont('Helvetica', 'bold'); doc.text('CUSTOMER', 115, 44);
-        doc.setFont('Helvetica', 'normal');
-        if (custName) doc.text(custName, 115, 50);
-        if (custEmail) doc.text(custEmail, 115, custName ? 55 : 50);
-        doc.setFont('Helvetica', 'bold'); doc.text('VEHICLE', 165, 44);
-        doc.setFont('Helvetica', 'normal');
-        const vDesc = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(' ');
-        if (vDesc) doc.text(doc.splitTextToSize(vDesc, 38), 165, 50);
-        doc.text(rego.toUpperCase(), 165, 60);
-        if (mileage) doc.text(`${Number(mileage).toLocaleString()} km`, 165, 65);
-        let y = 76;
-        const ensure = (need: number) => { if (y + need > 280) { doc.addPage(); y = 20; } };
-        buildChecklist().reduce((group: string, c: any) => {
-          if (c.category !== group) {
-            ensure(14); doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(255, 24, 0);
-            doc.text(c.category.toUpperCase(), 15, y); doc.setDrawColor(226, 232, 240); doc.line(15, y + 2, 195, y + 2);
-            y += 8;
-          }
-          doc.setFontSize(8.5); doc.setTextColor(21, 4, 2);
-          const stKey = c.status === 'Pass' ? 'pass' : c.status.startsWith('Attention') ? 'attention' : c.status === 'Fail' ? 'fail' : 'na';
-          ensure(c.note ? 10 : 6);
-          doc.setFont('Helvetica', 'normal'); doc.text(doc.splitTextToSize(c.item, 150), 15, y);
-          doc.setFont('Helvetica', 'bold');
-          doc.setTextColor(...(stKey === 'pass' ? [16, 185, 129] : stKey === 'attention' ? [217, 119, 6] : stKey === 'fail' ? [255, 24, 0] : [120, 120, 120]) as [number, number, number]);
-          doc.text(c.status, 195, y, { align: 'right' });
-          doc.setTextColor(21, 4, 2); y += 5;
-          if (c.note) {
-            const isRec = c.noteType === 'recommendation';
-            doc.setFont('Helvetica', isRec ? 'bolditalic' : 'italic'); doc.setFontSize(7.5);
-            doc.setTextColor(...(isRec ? [180, 83, 9] : [100, 100, 100]) as [number, number, number]);
-            doc.splitTextToSize(`— ${NOTE_TYPE_LABEL[c.noteType as NoteType]}: ${c.note}`, 170).forEach((l: string) => { ensure(4); doc.text(l, 18, y); y += 4; });
-            doc.setFontSize(8.5);
-          }
-          y += 1;
-          return c.category;
-        }, '');
-        const block = (title: string, text: string) => { if (!text.trim()) return; ensure(16); doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(255, 24, 0); doc.text(title, 15, y); y += 6; doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(21, 4, 2); doc.splitTextToSize(text.trim(), 180).forEach((l: string) => { ensure(5); doc.text(l, 15, y); y += 4.5; }); y += 3; };
-        block("INSPECTOR'S COMMENTS", comments); block('RECOMMENDATIONS', recommendationsText());
-        pdfBase64 = doc.output('datauristring').split(',')[1];
-      } catch (e) { console.warn('PDF gen failed', e); }
+      try { pdfBase64 = (await report()).output('datauristring').split(',')[1]; }
+      catch (e) { console.warn('PDF gen failed', e); }
     }
     try {
       const r = await mechanicFetch('/api/mechanic/ppi', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          mechanicId, workshopName, rego: rego.toUpperCase().trim(),
+          mechanicId, workshopName, rego: rego.toUpperCase().trim(), bookingId,
+          id: saved.rego === rego.toUpperCase().trim() ? saved.id : undefined,
           make: vehicle?.make, model: vehicle?.model, submodel: vehicle?.submodel, engine: vehicle?.engine,
           customerName: custName, customerEmail: custEmail, mileage,
           checklist: buildChecklist(), inspectorComments: comments, recommendations, complete, pdfBase64,
         }),
       });
       const d = await r.json();
-      if (r.ok) setSavedMsg(complete ? (custEmail ? '✓ Inspection completed & report emailed to customer.' : '✓ Inspection completed & saved.') : '✓ Progress saved.');
+      if (r.ok) { setSaved({ rego: rego.toUpperCase().trim(), id: d.ppi?.id, jobId: d.jobId || undefined }); if (complete) onCompleted?.(); }
+      if (r.ok) setSavedMsg(complete ? (custEmail ? '✓ Inspection completed & report emailed to customer. It’s under Completed jobs.' : '✓ Inspection completed. It’s under Completed jobs.') : '✓ Progress saved.');
       else setSavedMsg(d.error || 'Could not save.');
     } catch { setSavedMsg('Could not connect.'); }
     finally { setSaving(false); }
   };
 
   const downloadPDF = async () => {
-    const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-    const logo = await fetchDataUrl('/torqued-logo.png');
-    const ref = `PPI-${Date.now().toString(36).toUpperCase().slice(-8)}`;
-    if (logo) doc.addImage(logo, 'PNG', 15, 8, 52, 17.4);
-    doc.setFillColor(255, 24, 0); doc.rect(0, 30, 210, 2, 'F');
-    doc.setTextColor(21, 4, 2); doc.setFont('Helvetica', 'bold'); doc.setFontSize(11);
-    doc.text('PRE-PURCHASE INSPECTION', 195, 16, { align: 'right' });
-    doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(80, 80, 80);
-    doc.text(`Ref #${ref}`, 195, 22, { align: 'right' });
-    doc.text(new Date().toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' }), 195, 27, { align: 'right' });
-    doc.setTextColor(21, 4, 2); doc.setFontSize(9.5);
-    doc.setFont('Helvetica', 'bold'); doc.text('WORKSHOP', 15, 44);
-    doc.setFont('Helvetica', 'normal'); doc.text(workshopName || 'Torqued Workshop', 15, 50);
-    if (workshopAddress) doc.splitTextToSize(workshopAddress, 90).forEach((l: string, i: number) => doc.text(l, 15, 55 + i * 5));
-    doc.setFont('Helvetica', 'bold'); doc.text('CUSTOMER', 115, 44);
-    doc.setFont('Helvetica', 'normal');
-    if (custName) doc.text(custName, 115, 50);
-    if (custEmail) doc.text(custEmail, 115, custName ? 55 : 50);
-    doc.setFont('Helvetica', 'bold'); doc.text('VEHICLE', 165, 44);
-    doc.setFont('Helvetica', 'normal');
-    const vDesc = [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(' ');
-    if (vDesc) doc.text(doc.splitTextToSize(vDesc, 38), 165, 50);
-    doc.text(rego.toUpperCase(), 165, 60);
-    if (mileage) doc.text(`${Number(mileage).toLocaleString()} km`, 165, 65);
-    let y = 76;
-    const ensure = (need: number) => { if (y + need > 280) { doc.addPage(); y = 20; } };
-    CHECKLIST.forEach(group => {
-      ensure(14);
-      doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(255, 24, 0);
-      doc.text(group.category.toUpperCase(), 15, y); doc.setDrawColor(226, 232, 240); doc.line(15, y + 2, 195, y + 2);
-      y += 8; doc.setFontSize(8.5); doc.setTextColor(21, 4, 2);
-      group.items.forEach(item => {
-        const st = statuses[`${group.category}::${item}`] || 'na';
-        const note = notes[`${group.category}::${item}`] || '';
-        ensure(note ? 10 : 6);
-        doc.setFont('Helvetica', 'normal'); doc.text(doc.splitTextToSize(item, 150), 15, y);
-        doc.setFont('Helvetica', 'bold');
-        doc.setTextColor(...(st === 'pass' ? [16, 185, 129] : st === 'attention' ? [217, 119, 6] : st === 'fail' ? [255, 24, 0] : [120, 120, 120]) as [number, number, number]);
-        doc.text(STATUS_META[st].label, 195, y, { align: 'right' });
-        doc.setTextColor(21, 4, 2); y += 5;
-        if (note) {
-          const isRec = (noteTypes[`${group.category}::${item}`] || 'note') === 'recommendation';
-          doc.setFont('Helvetica', isRec ? 'bolditalic' : 'italic'); doc.setFontSize(7.5);
-          doc.setTextColor(...(isRec ? [180, 83, 9] : [100, 100, 100]) as [number, number, number]);
-          doc.splitTextToSize(`— ${NOTE_TYPE_LABEL[isRec ? 'recommendation' : 'note']}: ${note}`, 170).forEach((l: string) => { ensure(4); doc.text(l, 18, y); y += 4; });
-          doc.setFontSize(8.5); doc.setTextColor(21, 4, 2);
-        }
-      });
-      y += 3;
-    });
-    const block = (title: string, text: string) => { if (!text.trim()) return; ensure(16); doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(255, 24, 0); doc.text(title, 15, y); y += 6; doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(21, 4, 2); doc.splitTextToSize(text.trim(), 180).forEach((l: string) => { ensure(5); doc.text(l, 15, y); y += 4.5; }); y += 3; };
-    block("INSPECTOR'S COMMENTS", comments); block('RECOMMENDATIONS', recommendationsText());
-    ensure(12);
-    doc.setFont('Helvetica', 'italic'); doc.setFontSize(7.5); doc.setTextColor(150, 150, 150);
-    doc.text('Pre-Purchase Inspection via Torqued. Does NOT include high-voltage (hybrid/EV) battery testing. A visual & functional assessment only — not a guarantee of future reliability. Prices include 15% GST.', 15, Math.min(y + 4, 290), { maxWidth: 180 });
-    doc.save(`Torqued-PPI-${rego.toUpperCase()}.pdf`);
+    (await report()).save(`Torqued-PPI-${rego.toUpperCase()}.pdf`);
   };
 
   const inp = 'w-full bg-background border border-border rounded-xl px-3 py-2.5 text-sm text-foreground placeholder:text-muted outline-none focus:border-torqued-red';
@@ -377,6 +279,9 @@ export const PrePurchaseInspection: React.FC<{
             <Button variant="outline" className="border-border text-foreground" disabled={saving} onClick={() => save(false)}>Save progress</Button>
             <Button className="bg-torqued-red text-white" disabled={saving} onClick={() => save(true)}>Complete inspection</Button>
             <Button variant="outline" className="border-border text-foreground" onClick={downloadPDF}>Download PDF report</Button>
+            {saved.jobId && saved.rego === rego.toUpperCase().trim() && onInvoice && (
+              <Button variant="outline" className="border-border text-foreground" onClick={() => onInvoice(saved.jobId!)}>Download tax invoice</Button>
+            )}
           </div>
         </>
       )}
