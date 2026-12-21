@@ -193,11 +193,10 @@ export const MechanicDemo: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
 
   const renderDashboard = () => (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+      <div className="grid grid-cols-3 gap-3 sm:gap-4">
         <Card className="p-4"><p className="text-[10px] uppercase font-black text-muted">Today's Jobs</p><p className="text-2xl font-black text-foreground mt-1">2</p></Card>
         <Card className="p-4"><p className="text-[10px] uppercase font-black text-muted">Revenue (7d, net)</p><p className="text-2xl font-black text-foreground mt-1">{formatCurrency(2140)}</p></Card>
         <Card className="p-4"><p className="text-[10px] uppercase font-black text-muted">Pending</p><p className="text-2xl font-black text-foreground mt-1">{toAccept.length}</p></Card>
-        <Card className="p-4 bg-torqued-red text-white"><p className="text-[10px] uppercase font-black text-white/70">Couriers Today</p><p className="text-2xl font-black mt-1">1</p></Card>
       </div>
       <Card className="p-6 space-y-3">
         <p className="text-sm font-black uppercase tracking-widest text-muted">Today's Schedule</p>

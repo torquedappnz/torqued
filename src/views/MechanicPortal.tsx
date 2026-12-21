@@ -4,7 +4,9 @@ import { ImportWizard } from '../components/ImportWizard';
 import { VehicleHistory } from '../components/ImportedRecords';
 import { AccountPanel } from '../components/AccountPanel';
 import { PricedJobs } from '../components/PricedJobs';
+import { BookingDatePicker } from '../components/BookingDatePicker';
 import { renderPpiReport } from '../lib/ppiReport';
+import { checklistHtml, isPpiJob } from '../lib/ppiChecklist';
 import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink, BOOK_HEADING } from '../lib/documents';
 import type { PricedJob } from '../lib/jobPricing';
 import { DecimalInput } from '../components/DecimalInput';
@@ -67,8 +69,7 @@ import { supabase } from '../lib/supabase';
 import { authPasskey, registerPasskey, passkeysSupported, hasPasskey, listPasskeys, deletePasskey, describePasskey, passkeyAutofillSupported, cancelPasskeyRequest, type PasskeyRow } from '../lib/passkey';
 import { SERVICES } from '../constants';
 import {
-  InventoryPart,
-  DeliveryItem
+  InventoryPart
 } from '../types';
 
 
@@ -294,6 +295,22 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [profileAddrSuggestions, setProfileAddrSuggestions] = useState<{ display_name: string }[]>([]);
   const profileAddrTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // An uploaded logo as a PNG no wider or taller than 600px: every PDF can read it, and it stays small.
+  const asLogo = (file: File): Promise<string> => new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, 600 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.width * scale)); c.height = Math.max(1, Math.round(img.height * scale));
+      c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/png'));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('That file couldn’t be read as an image.')); };
+    img.src = url;
+  });
+
   useEffect(() => {
     if (!user) return;
     mechanicFetch(`/api/mechanic/onboarding-status?id=${user.id}`)
@@ -338,12 +355,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   // The square logo shown on the booking page, quotes and invoices.
   const uploadWorkshopLogo = async (file: File): Promise<string> => {
-    const imageBase64: string = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
+    const imageBase64 = await asLogo(file);
     const r = await mechanicFetch('/api/mechanic/profile-photo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mechanicId: user!.id, imageBase64 }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d.url) throw new Error(d.error || 'Could not upload the image.');
@@ -457,6 +469,9 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [qParts, setQParts] = useState<{ name: string; qty: number; unitPrice: number; job?: string; lines?: { label: string; amount: number }[] }[]>([]);
   const pendingJobsRef = useRef<PricedJob[]>([]);
   const [coldJobs, setColdJobs] = useState<PricedJob[]>([]);
+  const [coldManual, setColdManual] = useState<string[]>([]);     // jobs with no set price, to price by hand
+  const [coldStep, setColdStep] = useState<'details' | 'book'>('details');
+  const pendingManualRef = useRef<string[]>([]);
   const [qLabourHours, setQLabourHours] = useState(1);
   const [qLabourRate, setQLabourRate] = useState(145);
   const [qDiscount, setQDiscount] = useState(0);
@@ -582,6 +597,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     if (!qParts.some(p => p.name.trim())) { setQLabourHours(0); setQShopFee(0); }
     setQParts(prev => [...prev.filter(p => p.name.trim()), ...jobs.map(jobRow)]);
   };
+  const addManualLines = (names: string[]) => setQParts(prev => [...prev.filter(p => p.name.trim()), ...names.map(name => ({ name, qty: 1, unitPrice: 0 }))]);
   const togglePricedJob = (job: PricedJob) => {
     if (qParts.some(p => p.job === job.id)) setQParts(qParts.filter(p => p.job !== job.id));
     else addPricedJobs([job]);
@@ -616,6 +632,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       qBaselineRef.current = qSnapshot;
       const jobs = pendingJobsRef.current; pendingJobsRef.current = [];
       if (jobs.length) addPricedJobs(jobs);   // picked on the New quote form; saved like any other edit
+      const manual = pendingManualRef.current; pendingManualRef.current = [];
+      if (manual.length) addManualLines(manual);
       return;
     }
     if (qSnapshot === qBaselineRef.current) return;
@@ -701,6 +719,71 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       });
       downloadBase64Pdf(doc.output('datauristring').split(',')[1], `Torqued-PPI-${String(p.rego || job.id).toUpperCase()}.pdf`);
     } catch (e: any) { alert(e?.message || 'Couldn’t make the report.'); }
+  };
+
+  // Makes the quote, booked in when a drop-off was chosen, and opens it to review and edit.
+  const createColdQuote = async (date: string) => {
+    const form = { ...coldForm, date };
+    setColdBusy(true);
+    try {
+      const r = await mechanicFetch('/api/mechanic/cold-quote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mechanicId: user!.id, ...form }) });
+      const d = await r.json();
+      if (!r.ok) { alert(d.error || 'Could not create cold quote.'); return; }
+      setShowColdQuote(false);
+      setHistAccessState('idle'); setUnlockedHistory(null); setColdRegoLookedUp(false);
+      // Show it in the diary + Quotes straight away (mirrors the row the server created)
+      const fallbackRow = {
+        id: d.bookingId, mechanic_id: user!.id, vehicle_rego: coldForm.rego || null, customer_name: coldForm.customerName,
+        email: coldForm.email || null, customer_phone: coldForm.phone || null, service_ids: [], status: 'booked', payment_status: 'pending',
+        date: date || null, description: coldForm.description || null, is_cold_quote: true, total_price: 0,
+        quote_items: { meta: { channel: 'walk_in' } }, created_at: new Date().toISOString(),
+        vehicle_label: [coldForm.make, coldForm.model].filter(Boolean).join(' ') || coldForm.rego || '',
+      };
+      const newRow = d.row ? { ...fallbackRow, ...d.row, vehicle_label: fallbackRow.vehicle_label, vehicle_make: coldForm.make || null, vehicle_model: coldForm.model || null } : fallbackRow;
+      upsertRow(newRow);
+      pendingJobsRef.current = coldJobs; pendingManualRef.current = coldManual; setColdJobs([]); setColdManual([]);
+      openQuoteEditor({ ...rowToJobShape(newRow), model: `${coldForm.make} ${coldForm.model}`.trim() || coldForm.rego, services: [] }, newRow);
+    } catch { alert('Could not create cold quote.'); }
+    finally { setColdBusy(false); }
+  };
+
+  // Opens the inspection for a job, carrying on with anything saved for it.
+  const openInspection = (j: any) => {
+    setPpiPreloadRego(j.vehicle_rego || '');
+    setPpiPreloadName(j.customer_name && j.customer_name !== j.vehicle_rego ? j.customer_name : '');
+    setPpiPreloadEmail(j.email || j.customer_email || '');
+    setPpiPreloadMileage(j.mileage_out ? String(j.mileage_out) : j.mileage_in ? String(j.mileage_in) : '');
+    setPpiPreloadBooking(j.id);
+    setActiveTab('vehicle-health'); setHealthSubtab('ppi');
+  };
+
+  // The checklist on paper, with the customer and car filled in. The window is opened before
+  // anything is fetched, or the browser blocks it.
+  const printChecklist = async (job: any | null, typed?: any) => {
+    const w = window.open('', '_blank');
+    if (!w) { alert('Your browser blocked the print window. Allow pop-ups for Torqued and try again.'); return; }
+    let saved = typed?.saved, comments = typed?.comments, ppi: any = null;
+    if (job && !typed) {
+      w.document.write('<p style="font-family:Arial">Preparing the checklist…</p>');
+      const d = await mechanicFetch(`/api/mechanic/ppi-report?draft=1&bookingId=${encodeURIComponent(job.id)}`).then(r => r.ok ? r.json() : null).catch(() => null);
+      ppi = d?.ppi; saved = ppi?.checklist; comments = ppi?.inspector_comments;
+      w.document.open();
+    }
+    const who = job?.customer_name && job.customer_name !== job.vehicle_rego ? job.customer_name : '';
+    w.document.write(checklistHtml({
+      workshop: profileData.name || 'Workshop', address: profileData.address, phone: profileData.phone, logo: profileData.profilePhotoUrl || undefined,
+      customer: { name: typed?.name || who, phone: job?.customer_phone || job?.phone || '', email: typed?.email || job?.email || job?.customer_email || '' },
+      vehicle: {
+        description: typed?.vehicle || job?.vehicle_label || [job?.vehicle_year, job?.vehicle_make, job?.vehicle_model].filter(Boolean).join(' ') || [ppi?.make, ppi?.model].filter(Boolean).join(' '),
+        rego: typed?.rego || job?.vehicle_rego || '', mileage: typed?.mileage || ppi?.mileage || job?.mileage_in || job?.mileage_out,
+      },
+      ref: job ? String(job.id).toUpperCase() : '', when: job?.date ? `Booked ${fmtJobWhen(job.date)}` : '',
+      saved, comments,
+    }));
+    w.document.close();
+    const print = () => { w.focus(); w.print(); };
+    const logo = w.document.querySelector('img');
+    if (logo && !logo.complete) { logo.onload = print; logo.onerror = print; } else print();
   };
 
   // ── Channels & quote status (shared by diary + Quotes section) ────────────
@@ -1107,8 +1190,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const row: any = allJobRows.find((r: any) => r.id === job.id);
     const paid = row?.payment_status === 'confirmed';   // prepaid: the quote is now their invoice
     const logo = profileData.profilePhotoUrl ? await logoDataUrl(profileData.profilePhotoUrl) : null;
-    const [fallbackLogo, qr] = await Promise.all([
-      logo ? Promise.resolve(null) : fetchDataUrl('/torqued-logo.png'),
+    const [torquedLogo, qr] = await Promise.all([
+      fetchDataUrl('/torqued-logo.png'),
       fetchDataUrl(qrImageUrl(paid ? bookingLink(user!.id) : quoteLink(job.id))),
     ]);
     const custName = job.customerName || job.customer_name || '';
@@ -1120,7 +1203,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const doc = renderDocument(new jsPDF({ unit: 'mm', format: 'a4', compress: true }), {
       title: paid ? 'TAX INVOICE' : 'SERVICE QUOTE',
       meta: [['Ref', String(job.id || '').toUpperCase()], ['Date', today]],
-      logo, fallbackLogo,
+      logo, torquedLogo,
       workshop: [profileData.name || 'Workshop', profileData.address, profileData.phone, profileData.nzbn ? `NZBN ${profileData.nzbn}` : ''].filter(Boolean) as string[],
       customer: [custName, job.email || job.customer_email, job.phone || job.customer_phone].filter(Boolean),
       vehicle: [vehicleDesc === rego ? '' : vehicleDesc, rego, km ? `Odometer: ${km.toLocaleString('en-NZ')} km` : ''].filter(Boolean),
@@ -1544,6 +1627,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [unlockedHistory, setUnlockedHistory] = useState<{ imported: any[]; torquedJobs: any[] } | null>(null);
   const [coldRegoLookedUp, setColdRegoLookedUp] = useState(false);
   useEffect(() => { setColdJobs([]); }, [coldForm.rego, coldForm.make, coldForm.model, showColdQuote]);
+  useEffect(() => { setColdManual([]); setColdStep('details'); }, [showColdQuote]);
 
   // The owner reads the 6-digit code from their email → unlock straight away.
   const unlockHistoryWithCode = async () => {
@@ -1625,7 +1709,6 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [diagnosticStep, setDiagnosticStep] = useState<'review' | 'inspect' | 'quote' | 'sent'>('review');
   const [diagnosticFindings, setDiagnosticFindings] = useState('');
   const [customQuotePrice, setCustomQuotePrice] = useState('580');
-  const [deliveredParts, setDeliveredParts] = useState<DeliveryItem[]>([]);
   const [isAddingPart, setIsAddingPart] = useState(false);
   const [newPart, setNewPart] = useState<Partial<InventoryPart>>({ name: '', quantity: 0, unitPrice: 0, unit: 'each' });
   const [editingPartId, setEditingPartId] = useState<string | null>(null);
@@ -1876,7 +1959,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       .sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime());
     return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-3 gap-3 sm:gap-4">
         <Card className="p-3 sm:p-4 space-y-1 bg-card border-border">
           <p className="text-[10px] font-bold uppercase text-muted">Today's Jobs</p>
           <div className="flex items-end gap-2">
@@ -1895,16 +1978,10 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <h3 className="text-xl sm:text-3xl text-foreground">{incomingJobs.length}</h3>
           </div>
         </Card>
-        <Card className="p-3 sm:p-4 space-y-1 bg-torqued-red text-white border-torqued-red">
-          <p className="text-[10px] font-bold uppercase text-white/60">Couriers</p>
-          <div className="flex items-end gap-2">
-            <h3 className="text-xl sm:text-3xl text-white">{deliveredParts.filter(d => d.eta.includes('Today')).length}</h3>
-          </div>
-        </Card>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
-        <div className="lg:col-span-2 xl:col-span-3">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2">
           <Card className="h-full p-6 flex flex-col gap-6">
             <div className="flex justify-between items-center">
               <h3 className="text-xl">Weekly Revenue</h3>
@@ -1951,7 +2028,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         </Card>
       </div>
 
-      <div className="lg:col-span-2 xl:col-span-1 flex flex-col">
+      <div className="flex flex-col">
           <Card className="flex-1 p-6 flex flex-col gap-4 bg-card border-border">
             <h3 className="text-xl text-foreground">Today's Schedule</h3>
             <div className="space-y-4">
@@ -1984,43 +2061,6 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         </div>
       </div>
 
-        {/* Courier Overview Widget */}
-        <Card className="p-6 space-y-4 bg-card border-border">
-            <div className="flex justify-between items-center gap-4 flex-wrap">
-            <div>
-              <h3 className="text-xl text-foreground">Courier Feed</h3>
-              <p className="text-muted text-[10px] font-bold uppercase tracking-widest mt-1">Manual entries</p>
-            </div>
-            <Button variant="outline" size="sm" className="shrink-0 border-border text-foreground hover:bg-background" onClick={() => {
-              const supplier = prompt('Supplier / courier name:'); if (!supplier?.trim()) return;
-              const items = parseInt(prompt('Number of parts:') || '0', 10) || 0;
-              const eta = prompt('ETA (e.g. Tomorrow 9:00 AM):') || 'TBC';
-              setDeliveredParts(prev => [{ id: Math.random().toString(36).slice(2), supplier: supplier.trim(), items, eta, status: 'Expected', icon: '📦' }, ...prev]);
-            }}>+ Add delivery</Button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-              {deliveredParts.length === 0 && <p className="col-span-full text-sm text-muted italic">No deliveries logged. Tap "+ Add delivery" to track one.</p>}
-              {deliveredParts.map(delivery => (
-                <div key={delivery.id} className="flex gap-3 items-center bg-background p-3 rounded-2xl transition-all border border-border">
-                  <div className="text-2xl">{delivery.icon}</div>
-                  <div className="flex-1">
-                    <div className="flex justify-between items-center">
-                       <h4 className="text-sm font-bold">{delivery.supplier}</h4>
-                       <span className="text-[10px] font-mono text-emerald-500 font-bold uppercase">{delivery.status}</span>
-                    </div>
-                    <div className="flex justify-between items-center mt-1">
-                       <p className="text-xs text-muted">{delivery.items} parts arriving</p>
-                       <p className="text-[10px] font-bold text-muted">{delivery.eta}</p>
-                    </div>
-                  </div>
-                  <button onClick={() => setDeliveredParts(prev => prev.filter(d => d.id !== delivery.id))} className="text-muted hover:text-torqued-red"><X size={14} /></button>
-                </div>
-              ))}
-            </div>
-
-            <p className="text-[10px] font-bold uppercase tracking-widest text-muted">Automated courier tracking coming soon</p>
-        </Card>
     </div>
     );
   };
@@ -2481,6 +2521,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <>
                   <button type="button" className={actCls('green')} onClick={() => handleAcceptJob(job.id)}>Accept job</button>
                   <button type="button" className={actCls('plain')} onClick={() => setSelectedJobId(job.id)}>Health report</button>
+                  {(() => { const row = allJobRows.find((r: any) => r.id === job.id); return row && isPpiJob(row)
+                    ? <button type="button" className={actCls('plain')} onClick={() => printChecklist(row)}>Print checklist</button> : null; })()}
                   <button type="button" className={actCls('plain')} onClick={() => recordMileage(job, 'in')}>Check-in km</button>
                   {/* Check-out records the odometer, marks the job complete, emails the customer their car is ready + a review link, and files it to history. One step. */}
                   <button type="button" className={actCls('plain')} onClick={() => recordMileage(job, 'out')}>Check out &amp; complete</button>
@@ -2593,12 +2635,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     if (!file || !user?.id) return;
                     setProfilePhotoUploading(true);
                     try {
-                      const imageBase64: string = await new Promise((resolve, reject) => {
-                        const reader = new FileReader();
-                        reader.onload = () => resolve(reader.result as string);
-                        reader.onerror = reject;
-                        reader.readAsDataURL(file);
-                      });
+                      const imageBase64 = await asLogo(file);
                       const r = await mechanicFetch('/api/mechanic/profile-photo', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ mechanicId: user.id, imageBase64 }),
@@ -4001,19 +4038,13 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               );
             })()}
             <div className="flex flex-wrap gap-2 items-center">
-              {(j.service_ids || []).includes('ppi') && (j.status === 'completed' || j.quote_items?.meta?.ppiId) && (
-                <button type="button" className={actCls('plain')} onClick={() => downloadPpiReport(j)}>PPI report</button>
-              )}
-              {(j.service_ids || []).includes('ppi') && j.status !== 'completed' && (
-                <button type="button" className={actCls('primary')} onClick={() => {
-                  setPpiPreloadRego(j.vehicle_rego || '');
-                  setPpiPreloadName(j.customer_name && j.customer_name !== j.vehicle_rego ? j.customer_name : '');
-                  setPpiPreloadEmail(j.email || j.customer_email || '');
-                  setPpiPreloadMileage(j.mileage_in ? String(j.mileage_in) : '');
-                  setPpiPreloadBooking(j.id);
-                  setActiveTab('health'); setHealthSubtab('ppi');
-                }}>{j.quote_items?.meta?.ppiId ? 'Redo PPI' : 'Start PPI'}</button>
-              )}
+              {isPpiJob(j) && (<>
+                <button type="button" className={actCls(j.status === 'completed' ? 'plain' : 'primary')} onClick={() => openInspection(j)}>
+                  {!j.quote_items?.meta?.ppiId ? 'Start inspection' : j.status === 'completed' ? 'Open inspection' : 'Resume inspection'}
+                </button>
+                <button type="button" className={actCls('plain')} onClick={() => printChecklist(j)}>Print checklist</button>
+                {j.status === 'completed' && <button type="button" className={actCls('plain')} onClick={() => downloadPpiReport(j)}>PPI report</button>}
+              </>)}
               <button type="button" className={actCls('plain')} onClick={() => openQuoteEditor(jobShape)}>Edit quote</button>
               <button type="button" className={actCls('plain')} onClick={() => messageCustomer(jobShape)}>Message customer</button>
               {j.status !== 'completed' && <button type="button" className={actCls('primary')} onClick={() => recordMileage(jobShape, 'out')}>Check out</button>}
@@ -4600,12 +4631,13 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       <div className="flex gap-2">
         <button onClick={() => setHealthSubtab('health')}
           className={cn('px-4 h-9 rounded-xl text-xs font-black uppercase tracking-wider transition-all', healthSubtab === 'health' ? 'bg-torqued-red text-white' : 'bg-card border border-border text-muted hover:text-foreground')}>Health Lookup</button>
-        <button onClick={() => setHealthSubtab('ppi')}
+        <button onClick={() => { if (healthSubtab !== 'ppi') { setPpiPreloadBooking(''); setPpiPreloadRego(''); setPpiPreloadName(''); setPpiPreloadEmail(''); setPpiPreloadMileage(''); } setHealthSubtab('ppi'); }}
           className={cn('px-4 h-9 rounded-xl text-xs font-black uppercase tracking-wider transition-all', healthSubtab === 'ppi' ? 'bg-torqued-red text-white' : 'bg-card border border-border text-muted hover:text-foreground')}>Pre-Purchase Inspection</button>
       </div>
       {healthSubtab === 'health'
         ? <VehicleHealthLookup mechanicId={user?.id} />
-        : <PrePurchaseInspection key={ppiPreloadRego || 'ppi'} mechanicId={user?.id} workshopName={profileData.name} workshopAddress={profileData.address} initialRego={ppiPreloadRego || undefined} initialCustomerName={ppiPreloadName || undefined} initialCustomerEmail={ppiPreloadEmail || undefined} initialMileage={ppiPreloadMileage || undefined} logo={profileData.profilePhotoUrl || undefined} bookingId={ppiPreloadBooking || undefined}
+        : <PrePurchaseInspection key={ppiPreloadBooking || ppiPreloadRego || 'ppi'} mechanicId={user?.id} workshopName={profileData.name} workshopAddress={profileData.address} initialRego={ppiPreloadRego || undefined} initialCustomerName={ppiPreloadName || undefined} initialCustomerEmail={ppiPreloadEmail || undefined} initialMileage={ppiPreloadMileage || undefined} logo={profileData.profilePhotoUrl || undefined} bookingId={ppiPreloadBooking || undefined}
+          onPrint={sheet => printChecklist(allJobRows.find((r: any) => r.id === ppiPreloadBooking) || null, sheet)}
           onCompleted={() => setJobsReload(n => n + 1)} onInvoice={jobId => accountInvoice({ id: jobId }, false)} />}
     </div>
   );
@@ -5757,6 +5789,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       {showColdQuote && (
         <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
           <div role="dialog" aria-modal="true" aria-label="New quote" className="font-raleway w-full max-w-3xl bg-background border border-border rounded-3xl p-6 sm:p-8 space-y-5 max-h-[92vh] overflow-y-auto">
+            {coldStep === 'details' ? (<>
             <div>
               <h3 className="font-raleway font-bold normal-case text-2xl tracking-tight text-foreground">New quote</h3>
               <p className="text-xs text-muted">Add an email to send the quote; without one it's still saved and downloadable as a PDF. If they pay online you receive the full amount — Torqued takes no commission.</p>
@@ -5923,39 +5956,46 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
             <PricedJobs rego={coldForm.rego} make={coldForm.make} model={coldForm.model} mechanicId={user?.id || ''}
               selected={coldJobs.map(j => j.id)}
-              onToggle={job => setColdJobs(list => list.some(j => j.id === job.id) ? list.filter(j => j.id !== job.id) : [...list, job])} />
+              onToggle={job => setColdJobs(list => list.some(j => j.id === job.id) ? list.filter(j => j.id !== job.id) : [...list, job])}
+              onManual={name => setColdManual(list => list.includes(name) ? list : [...list, name])} />
+            {!!coldManual.length && (
+              <div className="flex flex-wrap gap-1.5">
+                {coldManual.map(name => (
+                  <button key={name} type="button" onClick={() => setColdManual(list => list.filter(n => n !== name))} aria-label={`Remove ${name}`}
+                    className="px-2.5 h-8 rounded-lg text-xs font-semibold border border-dashed border-torqued-red text-foreground inline-flex items-center gap-1.5">
+                    {name} <span className="text-muted">· price by hand</span> <X size={13} />
+                  </button>
+                ))}
+              </div>
+            )}
 
             <textarea value={coldForm.description} onChange={e => setColdForm(c => ({ ...c, description: e.target.value }))} rows={2} placeholder="Work required / notes" className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm text-foreground resize-none" />
-            <div className="space-y-1">
-              <label className="block text-xs font-semibold uppercase tracking-wide text-muted">Drop-off date & time (optional — books it straight into My Jobs & the diary)</label>
-              <input type="datetime-local" value={coldForm.date} onChange={e => setColdForm(c => ({ ...c, date: e.target.value }))} className="w-full bg-background border border-border rounded-lg px-3 h-10 text-sm text-foreground" />
-            </div>
             <div className="flex gap-2">
               <Button variant="outline" fullWidth className="text-foreground border-border" onClick={() => { setShowColdQuote(false); setHistAccessState('idle'); setUnlockedHistory(null); setColdRegoLookedUp(false); }}>Cancel</Button>
-              <Button fullWidth className="bg-torqued-red text-white" disabled={coldBusy || !coldForm.customerName.trim() || (!coldForm.email.trim() && !coldForm.phone.trim())} onClick={async () => {
-                setColdBusy(true);
-                try {
-                  const r = await mechanicFetch('/api/mechanic/cold-quote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mechanicId: user!.id, ...coldForm }) });
-                  const d = await r.json();
-                  if (!r.ok) { alert(d.error || 'Could not create cold quote.'); return; }
-                  setShowColdQuote(false);
-                  setHistAccessState('idle'); setUnlockedHistory(null); setColdRegoLookedUp(false);
-                  // Show it in the diary + Quotes straight away (mirrors the row the server created)
-                  const fallbackRow = {
-                    id: d.bookingId, mechanic_id: user!.id, vehicle_rego: coldForm.rego || null, customer_name: coldForm.customerName,
-                    email: coldForm.email || null, customer_phone: coldForm.phone || null, service_ids: [], status: 'booked', payment_status: 'pending',
-                    date: coldForm.date || null, description: coldForm.description || null, is_cold_quote: true, total_price: 0,
-                    quote_items: { meta: { channel: 'walk_in' } }, created_at: new Date().toISOString(),
-                    vehicle_label: [coldForm.make, coldForm.model].filter(Boolean).join(' ') || coldForm.rego || '',
-                  };
-                  const newRow = d.row ? { ...fallbackRow, ...d.row, vehicle_label: fallbackRow.vehicle_label, vehicle_make: coldForm.make || null, vehicle_model: coldForm.model || null } : fallbackRow;
-                  upsertRow(newRow);
-                  pendingJobsRef.current = coldJobs; setColdJobs([]);
-                  openQuoteEditor({ ...rowToJobShape(newRow), model: `${coldForm.make} ${coldForm.model}`.trim() || coldForm.rego, services: [] }, newRow);
-                } catch { alert('Could not create cold quote.'); }
-                finally { setColdBusy(false); }
-              }}>{coldBusy ? 'Creating…' : 'Build quote →'}</Button>
+              <Button fullWidth className="bg-torqued-red text-white" disabled={!coldForm.customerName.trim() || (!coldForm.email.trim() && !coldForm.phone.trim())} onClick={() => setColdStep('book')}>Next →</Button>
             </div>
+            </>) : (() => {
+              const first = coldForm.customerName.trim().split(/\s+/)[0];
+              const car = [coldForm.make, coldForm.model].filter(Boolean).join(' ') || coldForm.rego || 'car';
+              const work = [...coldJobs.map(j => ({ name: j.name, price: `$${j.total.toLocaleString('en-NZ')}` })), ...coldManual.map(name => ({ name, price: 'to price' }))];
+              return (<>
+                <div>
+                  <h3 className="font-raleway font-bold normal-case text-2xl tracking-tight text-foreground">Ready to book {first}’s {car} in for service?</h3>
+                  <p className="text-sm text-muted">Pick the drop-off day and time. It goes straight into My Jobs and the diary.</p>
+                </div>
+                {!!work.length && (
+                  <ul className="rounded-xl border border-border bg-card px-3 py-2 text-sm divide-y divide-border">
+                    {work.map(w => <li key={w.name} className="flex justify-between gap-3 py-1"><span className="text-foreground">{w.name}</span><span className="text-muted tabular-nums">{w.price}</span></li>)}
+                  </ul>
+                )}
+                <BookingDatePicker mechanicId={user?.id || ''} value={coldForm.date} onChange={date => setColdForm(c => ({ ...c, date }))} />
+                <div className="flex flex-col-reverse sm:flex-row gap-2">
+                  <Button variant="outline" className="text-foreground border-border" disabled={coldBusy} onClick={() => setColdStep('details')}>Back</Button>
+                  <Button variant="outline" className="sm:flex-1 text-foreground border-border" disabled={coldBusy} onClick={() => createColdQuote('')}>Not yet, just the quote</Button>
+                  <Button className="sm:flex-1 bg-torqued-red text-white" disabled={coldBusy || !coldForm.date} onClick={() => createColdQuote(coldForm.date)}>{coldBusy ? 'Creating…' : 'Book & build quote →'}</Button>
+                </div>
+              </>);
+            })()}
           </div>
         </div>
       )}
@@ -6087,7 +6127,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
                     <section className={UI_CARD} aria-label="Priced jobs">
                       <PricedJobs rego={quoteJob.rego || quoteJob.reg || row?.vehicle_rego} make={row?.vehicle_make} model={row?.vehicle_model} mechanicId={user?.id || ''}
-                        selected={qParts.filter(p => p.job).map(p => p.job!)} onToggle={togglePricedJob} />
+                        selected={qParts.filter(p => p.job).map(p => p.job!)} onToggle={togglePricedJob} onManual={name => addManualLines([name])} />
                     </section>
 
                     <section className={UI_CARD} aria-label="Parts">

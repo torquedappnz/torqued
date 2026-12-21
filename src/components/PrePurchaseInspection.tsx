@@ -1,51 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import jsPDF from 'jspdf';
 import { renderPpiReport } from '../lib/ppiReport';
+import { CHECKLIST } from '../lib/ppiChecklist';
 import { Card } from './Card';
 import { Button } from './Button';
 import { cn } from '../utils';
 import { mechanicFetch } from '../lib/mechanicFetch';
-
-// Inspection checklist — grouped by area. Excludes high-voltage battery testing by design.
-const CHECKLIST: { category: string; items: string[] }[] = [
-  { category: 'Structural / Body', items: [
-    'Panel alignment & gaps',
-    'Paint overspray / filler (signs of prior repair)',
-    'Underbody rust (critical in NZ)',
-    'Chassis rail inspection',
-    'Boot / firewall / engine bay (accident repair signs)',
-  ]},
-  { category: 'Drivetrain & Engine', items: [
-    'Engine oil condition & level',
-    'Coolant condition & level',
-    'Brake fluid condition & level',
-    'Transmission fluid',
-    'Belts & hoses condition',
-    'Leaks (oil / coolant / power steering)',
-    'Cold start behaviour & idle quality',
-    'Transmission shift quality (auto / manual)',
-    'AWD / 4WD engagement (if applicable)',
-  ]},
-  { category: 'Brakes & Suspension', items: [
-    'Brake pad thickness',
-    'Brake rotor thickness',
-    'Shock absorber condition',
-    'Bushes, ball joints, wheel bearings, CV joints',
-    'Steering rack play & boots',
-  ]},
-  { category: 'Tyres', items: [
-    'Tread depth (front, rear & spare)',
-    'Tyre age (DOT code)',
-    'Uneven wear patterns (alignment / suspension)',
-  ]},
-  { category: 'Electrical & Safety', items: [
-    'All exterior & interior lights',
-    '12V battery health (load test — excludes HV battery)',
-    'OBD-II live fault code scan',
-    'A/C & heating function',
-    'Windscreen wipers & washers',
-  ]},
-];
 
 type Status = 'pass' | 'attention' | 'fail' | 'na';
 // Each item note can be a plain observation or a recommendation to the buyer.
@@ -75,7 +35,9 @@ export const PrePurchaseInspection: React.FC<{
   bookingId?: string;               // the booked job this inspection is for, if any
   onInvoice?: (jobId: string) => void;
   onCompleted?: () => void;
-}> = ({ mechanicId, workshopName, workshopAddress, initialRego, initialCustomerName, initialCustomerEmail, initialMileage, logo, bookingId, onInvoice, onCompleted }) => {
+  onPrint?: (sheet: { rego: string; vehicle: string; name: string; email: string; mileage: string; saved: { category: string; item: string; status: string; note?: string }[]; comments: string }) => void;
+}> = ({ mechanicId, workshopName, workshopAddress, initialRego, initialCustomerName, initialCustomerEmail, initialMileage, logo, bookingId, onInvoice, onCompleted, onPrint }) => {
+  const [loading, setLoading] = useState(!!bookingId);
   // Saving again updates the same inspection instead of adding a copy.
   const [saved, setSaved] = useState<{ rego: string; id?: string; jobId?: string }>({ rego: '' });
   const [rego, setRego] = useState(initialRego || '');
@@ -96,8 +58,31 @@ export const PrePurchaseInspection: React.FC<{
   const [drafting, setDrafting] = useState(false);
   const [draftErr, setDraftErr] = useState<string | null>(null);
 
+  // Opened from a job: carry on with what was saved for it, else start from the job's details.
   useEffect(() => {
-    if (initialRego) lookup(initialRego);
+    if (!bookingId) { if (initialRego) lookup(initialRego); return; }
+    mechanicFetch(`/api/mechanic/ppi-report?draft=1&bookingId=${encodeURIComponent(bookingId)}`)
+      .then(r => r.ok ? r.json() : Promise.reject(new Error('unavailable')))
+      .then(({ ppi }) => {
+        if (!ppi) { if (initialRego) lookup(initialRego); return; }
+        const marks: Record<string, Status> = {}, said: Record<string, string> = {}, kinds: Record<string, NoteType> = {};
+        for (const c of ppi.checklist || []) {
+          const key = `${c.category}::${c.item}`;
+          const status = (Object.keys(STATUS_META) as Status[]).find(k => STATUS_META[k].label === c.status);
+          if (status && (status !== 'na' || c.note)) marks[key] = status;
+          if (c.note) { said[key] = c.note; kinds[key] = c.noteType === 'recommendation' ? 'recommendation' : 'note'; }
+        }
+        setStatuses(marks); setNotes(said); setNoteTypes(kinds);
+        setRego(ppi.rego || ''); setMileage(ppi.mileage != null ? String(ppi.mileage) : initialMileage || '');
+        setVehicle({ make: ppi.make, model: ppi.model, submodel: ppi.submodel, engine: ppi.engine });
+        setCustName(ppi.customer_name || initialCustomerName || ''); setCustEmail(ppi.customer_email || initialCustomerEmail || '');
+        setComments(ppi.inspector_comments || ''); setRecommendations(ppi.recommendations || '');
+        setSaved({ rego: ppi.rego || '', id: ppi.id, jobId: ppi.status === 'completed' ? bookingId : undefined });
+        setStarted(true);
+      })
+      // Never show a blank form over saved work: a later save would be a second copy.
+      .catch(() => setSavedMsg('Couldn’t load the saved inspection. Open it from the job again.'))
+      .finally(() => setLoading(false));
   }, []);
 
   const lookup = async (plateOverride?: string) => {
@@ -215,6 +200,9 @@ export const PrePurchaseInspection: React.FC<{
         )}
       </Card>
 
+      {loading && <p className="text-sm text-muted" role="status">Opening the inspection…</p>}
+      {!started && savedMsg && <p className="text-sm font-bold text-torqued-red" role="alert">{savedMsg}</p>}
+
       {started && (
         <>
           {CHECKLIST.map(group => (
@@ -279,6 +267,10 @@ export const PrePurchaseInspection: React.FC<{
             <Button variant="outline" className="border-border text-foreground" disabled={saving} onClick={() => save(false)}>Save progress</Button>
             <Button className="bg-torqued-red text-white" disabled={saving} onClick={() => save(true)}>Complete inspection</Button>
             <Button variant="outline" className="border-border text-foreground" onClick={downloadPDF}>Download PDF report</Button>
+            {onPrint && <Button variant="outline" className="border-border text-foreground" onClick={() => onPrint({
+              rego: rego.toUpperCase(), vehicle: [vehicle?.year, vehicle?.make, vehicle?.model].filter(Boolean).join(' '),
+              name: custName, email: custEmail, mileage, saved: buildChecklist(), comments,
+            })}>Print checklist</Button>}
             {saved.jobId && saved.rego === rego.toUpperCase().trim() && onInvoice && (
               <Button variant="outline" className="border-border text-foreground" onClick={() => onInvoice(saved.jobId!)}>Download tax invoice</Button>
             )}
