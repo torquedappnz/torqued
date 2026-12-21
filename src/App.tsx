@@ -5,9 +5,11 @@ import { MechanicPortal } from './views/MechanicPortal';
 import { MechanicDemo } from './views/MechanicDemo';
 import { AdminPortal } from './views/AdminPortal';
 import { PrivacyPolicy } from './views/PrivacyPolicy';
+import { InsuranceLanding } from './components/Insurance';
+import { INTENT_KEY } from './lib/mbiClient';
 import { useAuth } from './context/AuthContext';
 
-type View = 'landing' | 'customer' | 'mechanic' | 'mechanic-demo' | 'admin' | 'privacy-policy';
+type View = 'landing' | 'customer' | 'mechanic' | 'mechanic-demo' | 'admin' | 'privacy-policy' | 'insurance';
 
 function pathToView(path: string): View | null {
   if (path.startsWith('/customer')) return 'customer';
@@ -16,6 +18,7 @@ function pathToView(path: string): View | null {
   if (path === '/onboarding/migrate' || path.startsWith('/settings/')) return 'mechanic';
   if (path.startsWith('/admin')) return 'admin';
   if (path.startsWith('/privacy-policy')) return 'privacy-policy';
+  if (path.startsWith('/insurance')) return 'insurance';
   if (path === '/' || path === '') return 'landing';
   return null;
 }
@@ -79,6 +82,8 @@ export default function App() {
         return <MechanicDemo onBack={() => navigateTo('landing')} />;
       case 'admin':
         return <AdminPortal onBack={() => navigateTo('landing')} />;
+      case 'insurance':
+        return <InsuranceLanding onBack={() => navigateTo('landing')} onOpenPortal={intent => { try { sessionStorage.setItem(INTENT_KEY, intent); } catch { /* blocked */ } navigateTo('customer'); }} />;
       case 'privacy-policy':
         return <PrivacyPolicy onBack={() => navigateTo('landing')} />;
       default:

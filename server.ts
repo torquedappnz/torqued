@@ -9,6 +9,7 @@ import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { importRoutes } from './src/server/importRoutes.js';
+import { mbiRoutes } from './src/server/mbiRoutes.js';
 import { jobForInspection, linkInspections } from './src/server/ppiJobs.js';
 import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink, BOOK_HEADING } from './src/lib/documents.js';
 import { every } from './src/server/shared.js';
@@ -5365,6 +5366,13 @@ const importDeps = {
   },
 };
 const importHousekeeping = importRoutes(app, importDeps);
+
+// Mechanical breakdown insurance: hidden until an admin switches it on
+mbiRoutes(app, {
+  getSupabaseAdmin,
+  staffKeyValid: (key: string) => !!key && ((!!process.env.ADMIN_PASSWORD && key === process.env.ADMIN_PASSWORD) || !!readAdminSession(key)),
+  requireCustomer, customerOf, lookupPlateData, mergeQuoteMeta, quoteTotalOf, buildBookingPdf,
+});
 
 // POST /api/admin/set-subscription — suspend/reactivate a mechanic
 app.post('/api/admin/set-subscription', async (req, res) => {

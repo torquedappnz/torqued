@@ -2,8 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Logo } from '../components/Logo';
 import { Button } from '../components/Button';
 import { PayoutsAdmin } from '../components/PayoutsAdmin';
+import { MbiAdmin } from '../components/MbiAdmin';
 import { authPasskey, registerPasskey, passkeysSupported, hasPasskey } from '../lib/passkey';
-import { LayoutDashboard, Search, Wrench, BookOpen, Landmark, Shield, Rocket, ChevronRight, Download } from 'lucide-react';
+import { LayoutDashboard, Search, Wrench, BookOpen, Landmark, Shield, ShieldCheck, Rocket, ChevronRight, Download } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { PLANS, planById } from '../plans';
 
@@ -19,7 +20,7 @@ export const AdminPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
   const [setupDone, setSetupDone] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<'overview' | 'search' | 'mechanics' | 'bookings' | 'payouts' | 'compliance' | 'postmvp'>('overview');
+  const [tab, setTab] = useState<'overview' | 'search' | 'mechanics' | 'bookings' | 'payouts' | 'insurance' | 'compliance' | 'postmvp'>('overview');
   const [overview, setOverview] = useState<any>(null);
   const [mechanics, setMechanics] = useState<any[]>([]);
   const [mechFilter, setMechFilter] = useState<'all' | 'live' | 'onboarding'>('all');
@@ -528,6 +529,7 @@ export const AdminPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
     { id: 'mechanics', label: 'Mechanics', icon: Wrench },
     { id: 'bookings', label: 'Bookings', icon: BookOpen },
     { id: 'payouts', label: 'Payouts', icon: Landmark },
+    { id: 'insurance', label: 'Insurance', icon: ShieldCheck },
     { id: 'compliance', label: 'Compliance', icon: Shield },
     { id: 'postmvp', label: 'Post-MVP', icon: Rocket },
   ] as const;
@@ -965,12 +967,14 @@ export const AdminPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) => {
           </div>
         )}
 
+        {tab === 'insurance' && <MbiAdmin adminKey={key} />}
+
         {tab === 'postmvp' && (
           <div className="space-y-4">
             <h2 className="text-2xl font-black uppercase tracking-tight text-foreground">Post-MVP Innovations</h2>
             <div className="bg-card border border-border rounded-2xl p-6 space-y-3">
-              <h3 className="font-black text-torqued-red uppercase text-sm">MBI Claims (parked)</h3>
-              <p className="text-sm text-muted leading-relaxed">$99 diagnostic → mechanic manual quote → customer downloads quotes as PDF for their insurer. Infrastructure exists, hidden from the live flow. Future: MBI provider integrations + automatic parts ordering.</p>
+              <h3 className="font-black text-torqued-red uppercase text-sm">MBI (built, hidden)</h3>
+              <p className="text-sm text-muted leading-relaxed">Quote and buy cover, claims through the $99 inspection, insurer approval and split billing. Hidden until an insurer signs up: see the Insurance tab. Future: insurer integration + automatic parts ordering.</p>
             </div>
             <div className="bg-card border border-border rounded-2xl p-6 space-y-2">
               <h3 className="font-black text-torqued-red uppercase text-sm">Roadmap</h3>
