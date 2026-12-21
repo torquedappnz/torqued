@@ -123,8 +123,8 @@ export function buildRecords(tables: Table[]): { records: Rec[]; skipped: { cate
       } else if (category === 'inventory') {
         const name = n.clean(get('name'), 200), sku = n.clean(get('sku'), 80);
         if (!name && !sku) return skip('missing_required');
-        add(id || sku || hash(n.nameKey(name)), { name: name || sku, sku, cost_price: n.number(get('cost')), unit_price: n.number(get('sell')),
-          quantity: n.whole(get('qty'), 1_000_000), supplier_name: n.clean(get('supplier'), 160), min_stock_level: n.whole(get('minStock'), 1_000_000) });
+        add(id || sku || hash(n.nameKey(name)), { name: name || sku, sku, unit_price: n.number(get('cost')), sell_price_incl_gst: n.number(get('sell')),
+          quantity: n.whole(get('qty'), 1_000_000), supplier: n.clean(get('supplier'), 160), min_stock_level: n.whole(get('minStock'), 1_000_000) });
       } else {
         const name = n.clean(get('name'), 160);
         if (!name) return skip('missing_required');

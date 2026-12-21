@@ -3,6 +3,9 @@ import { jsPDF } from 'jspdf';
 import { ImportWizard } from '../components/ImportWizard';
 import { VehicleHistory } from '../components/ImportedRecords';
 import { AccountPanel } from '../components/AccountPanel';
+import { PricedJobs } from '../components/PricedJobs';
+import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink } from '../lib/documents';
+import type { PricedJob } from '../lib/jobPricing';
 import { DecimalInput } from '../components/DecimalInput';
 import { PLANS, LAUNCH_OFFER, planById, PlanTier } from '../plans';
 import { motion, AnimatePresence } from 'motion/react';
@@ -259,6 +262,10 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [obSaving, setObSaving] = useState(false);
   const [obError, setObError] = useState('');
   const [obBank, setObBank] = useState({ name: '', number: '' });   // saved on its own, never with the profile
+  const [accountError, setAccountError] = useState(false);
+  const [accountTry, setAccountTry] = useState(0);
+  const [obLogo, setObLogo] = useState('');
+  const [obLogoBusy, setObLogoBusy] = useState(false);
   const [ob, setOb] = useState<{
     name: string; legal_name: string; nzbn: string; address: string; phone: string;
     owner_name: string; owner_phone: string; years_in_trade: string; bio: string;
@@ -269,7 +276,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     name: '', legal_name: '', nzbn: '', address: '', phone: '', owner_name: '', owner_phone: '',
     years_in_trade: '', bio: '',
     labour_rate: 145, technicians: 1, parts_lead_days: 1,
-    billing_start_date: (() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toISOString().slice(0, 10); })(),
+    billing_start_date: (() => { const d = new Date(); d.setDate(d.getDate() + 1); return localISO(d); })(),
     signer_title: '', gst_number: '', wants_wof: false, subscription_tier: 'pro',
   });
   // OTP email verification (step 0)
@@ -289,12 +296,24 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   useEffect(() => {
     if (!user) return;
     mechanicFetch(`/api/mechanic/onboarding-status?id=${user.id}`)
-      .then(r => r.json())
+      .then(r => r.ok ? r.json() : Promise.reject(new Error('unavailable')))
       .then(d => {
+        setAccountError(false);
         setOnboardingComplete(!!d.complete);
         setAgreementSigned(!!d.agreementSigned);
         if (!d.complete) {
-          setOb(o => ({ ...o, name: user.user_metadata?.name || o.name }));
+          // Pick up where they left off. Bank details are never kept in the browser.
+          let draft: any = null;
+          try { draft = JSON.parse(localStorage.getItem(`torqued_onboarding_${user.id}`) || 'null'); } catch {}
+          setOb(o => {
+            const next = { ...o, name: user.user_metadata?.name || o.name, ...(draft?.ob || {}) };
+            if (next.billing_start_date < localISO(new Date())) next.billing_start_date = o.billing_start_date;
+            return next;
+          });
+          setObEmail(draft?.email || user.email || '');
+          setObOtpVerified(!!draft?.verified);
+          setObStep(draft?.step || 0);
+          setObLogo(draft?.logo || '');
         } else if (!d.agreementSigned && d.profile) {
           // Admin-onboarded account: business details are already filled in — only
           // the contract-signing step is outstanding, so jump straight to it.
@@ -308,8 +327,27 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           setObStep(4);
         }
       })
-      .catch(() => { setOnboardingComplete(true); setAgreementSigned(true); });
-  }, [user]);
+      .catch(() => setAccountError(true));
+  }, [user, accountTry]);
+
+  useEffect(() => {
+    if (!user || onboardingComplete !== false) return;
+    try { localStorage.setItem(`torqued_onboarding_${user.id}`, JSON.stringify({ step: obStep, ob, email: obEmail, verified: obOtpVerified, logo: obLogo })); } catch {}
+  }, [user, onboardingComplete, obStep, ob, obEmail, obOtpVerified, obLogo]);
+
+  // The square logo shown on the booking page, quotes and invoices.
+  const uploadWorkshopLogo = async (file: File): Promise<string> => {
+    const imageBase64: string = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    const r = await mechanicFetch('/api/mechanic/profile-photo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mechanicId: user!.id, imageBase64 }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.url) throw new Error(d.error || 'Could not upload the image.');
+    return d.url;
+  };
 
   // Capacity settings
   const [cap, setCap] = useState({ technicians: 1, parts_lead_days: 1, labour_rate: 145, cancellation_notice_hours: 72, cancellation_partial_refund_pct: 80 });
@@ -415,7 +453,9 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   // Quote builder
   const [quoteJob, setQuoteJob] = useState<any | null>(null);
-  const [qParts, setQParts] = useState<{ name: string; qty: number; unitPrice: number }[]>([]);
+  const [qParts, setQParts] = useState<{ name: string; qty: number; unitPrice: number; job?: string; lines?: { label: string; amount: number }[] }[]>([]);
+  const pendingJobsRef = useRef<PricedJob[]>([]);
+  const [coldJobs, setColdJobs] = useState<PricedJob[]>([]);
   const [qLabourHours, setQLabourHours] = useState(1);
   const [qLabourRate, setQLabourRate] = useState(145);
   const [qDiscount, setQDiscount] = useState(0);
@@ -535,7 +575,23 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const qLabourTotal = (qLabourHours || 0) * (qLabourRate || 0);
   const qOtherTotal = qOther.reduce((s, o) => s + (o.amount || 0), 0);
   const qTotal = Math.max(0, qPartsTotal + qLabourTotal + qOtherTotal + (qShopFee || 0) - (qDiscount || 0));
-  const qItemsNow = useMemo(() => ({ parts: qParts, labourHours: qLabourHours, labourRate: qLabourRate, shopFee: qShopFee, other: qOther, discount: qDiscount, notes: qNotes, leadTimeDays: qLeadTimeDays || 0 }),
+  const jobRow = (j: PricedJob) => ({ name: j.name, qty: 1, unitPrice: j.total, job: j.id, lines: j.lines });
+  // A priced job already includes its labour and shop fee, so an otherwise empty quote drops the defaults.
+  const addPricedJobs = (jobs: PricedJob[]) => {
+    if (!qParts.some(p => p.name.trim())) { setQLabourHours(0); setQShopFee(0); }
+    setQParts(prev => [...prev.filter(p => p.name.trim()), ...jobs.map(jobRow)]);
+  };
+  const togglePricedJob = (job: PricedJob) => {
+    if (qParts.some(p => p.job === job.id)) setQParts(qParts.filter(p => p.job !== job.id));
+    else addPricedJobs([job]);
+  };
+  // The itemised form customer bookings carry, for the jobs still on the quote.
+  const jobServices = (rows: typeof qParts) => rows.filter(p => p.job).map(p => {
+    const total = (p.qty || 0) * (p.unitPrice || 0);
+    const adds = Math.abs((p.lines || []).reduce((t, l) => t + l.amount, 0) - total) < 0.005;
+    return { name: p.name, total, lines: adds ? p.lines || [] : [] };
+  });
+  const qItemsNow = useMemo(() => ({ services: jobServices(qParts), parts: qParts, labourHours: qLabourHours, labourRate: qLabourRate, shopFee: qShopFee, other: qOther, discount: qDiscount, notes: qNotes, leadTimeDays: qLeadTimeDays || 0 }),
     [qParts, qLabourHours, qLabourRate, qShopFee, qOther, qDiscount, qNotes, qLeadTimeDays]);
   const qSnapshot = JSON.stringify(qItemsNow);
   // Autosave: every edit is saved to the quote's draft ~1s after typing stops.
@@ -555,7 +611,12 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   };
   useEffect(() => {
     if (!quoteJob?.id) return;
-    if (qBaselineRef.current === null) { qBaselineRef.current = qSnapshot; return; }   // first render after opening
+    if (qBaselineRef.current === null) {   // first render after opening
+      qBaselineRef.current = qSnapshot;
+      const jobs = pendingJobsRef.current; pendingJobsRef.current = [];
+      if (jobs.length) addPricedJobs(jobs);   // picked on the New quote form; saved like any other edit
+      return;
+    }
     if (qSnapshot === qBaselineRef.current) return;
     clearTimeout(qDraftTimer.current);
     qDraftTimer.current = setTimeout(() => { saveDraftNow(); }, 1000);
@@ -614,161 +675,12 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     doc.save(`Torqued-Weekly-Report-${start.toISOString().slice(0, 10)}.pdf`);
   };
 
-  // Build & download a branded TAX INVOICE for a paid job (from its stored quote_items)
-  // Per-service parts/labour/fee breakdown for a fleet-prices entry — mirrors
-  // the customer-facing Job Breakdown card so a mechanic's own invoice export
-  // shows the same itemisation the customer saw, not one flat total per job.
-  const buildServiceBreakdown = (id: string, fp: any): { label: string; amount: number }[] => {
-    if (!fp) return [];
-    const lines: { label: string; amount: number }[] = [];
-    const isConsumableService = id === 'oil' || id === 'full' || id === 'transmission';
-    if (isConsumableService && fp.filterCostHigh !== undefined) {
-      lines.push({ label: `${id === 'transmission' ? 'Transmission fluid' : 'Engine oil'}${fp.fluidCapacityL ? ` (${fp.fluidCapacityL}L)` : ''}`, amount: fp.fluidCostHigh });
-      if (fp.gearOilCostHigh > 0) {
-        lines.push({ label: `${fp.gearOilType || 'Final drive gear oil'}${fp.gearOilCapacityL ? ` (${fp.gearOilCapacityL}L)` : ''}`, amount: fp.gearOilCostHigh });
-      }
-      lines.push({ label: fp.filterName || 'Filter', amount: fp.filterCostHigh });
-      if (fp.labourLow > 0) lines.push({ label: `Labour${fp.labourHours ? ` (${fp.labourHours} hrs)` : ''}`, amount: fp.labourLow });
-      if (fp.feeAmount > 0) lines.push({ label: fp.feeType === 'shop' ? 'Shop fee' : 'Freight', amount: fp.feeAmount });
-      return lines;
-    }
-    const isFluid = id === 'transmission' || id === 'brake_fluid' || id === 'coolant_flush';
-    if (isFluid && fp.fluidType) {
-      lines.push({ label: `Fluid (${fp.fluidType}${fp.fluidCapacityL ? ` · ${fp.fluidCapacityL}L` : ''})`, amount: fp.fluidCostHigh ?? fp.partsHigh });
-    } else if (fp.partsLow > 0) {
-      lines.push({ label: 'Parts', amount: fp.partsHigh });
-    }
-    if (fp.labourLow > 0) lines.push({ label: `Labour${fp.labourHours ? ` (${fp.labourHours} hrs)` : ''}`, amount: fp.labourLow });
-    if (fp.shopFee > 0) lines.push({ label: 'Shop fee', amount: fp.shopFee });
-    else if (fp.feeAmount > 0) lines.push({ label: fp.feeType === 'shop' ? 'Shop fee' : 'Freight', amount: fp.feeAmount });
-    if ((id === 'brake_fluid' || id === 'coolant_flush') && fp.sundries > 0) lines.push({ label: 'Sundries', amount: fp.sundries });
-    return lines;
-  };
 
   const exportInvoice = async (job: any) => {
-    const qi = job.quote_items || {};
-    let parts = Array.isArray(qi.parts) ? qi.parts.filter((p: any) => p.name) : [];
-    const labourTotal = (qi.labourHours || 0) * (qi.labourRate || 0);
-    const otherList = Array.isArray(qi.other) ? qi.other.filter((o: any) => o.name) : [];
-    const total = parseFloat(job.quoted_price ?? job.total_price) || 0;
-    let services: { name: string; total: number; lines: { label: string; amount: number }[] }[] =
-      Array.isArray(qi.services) ? qi.services.filter((s: any) => s.name) : [];
-
-    // Older/manually-created bookings don't always carry a quote_items breakdown.
-    // Rather than print blank prices next to each service, re-derive per-service
-    // prices (with the same parts/labour/fee itemisation) from live fleet
-    // pricing — falling back to an even split of the known total only when a
-    // service has no fleet price at all.
-    if (services.length === 0 && parts.length === 0 && labourTotal === 0 && (job.service_ids || []).length > 0) {
-      const svcIds: string[] = job.service_ids;
-      const svcNames = svcIds.map((id: string) => SERVICES.find(s => s.id === id)?.name || id);
-      let priced: Record<string, any> = {};
-      if (job.vehicle_rego) {
-        try {
-          const r = await fetch(`/api/fleet-prices?rego=${encodeURIComponent(job.vehicle_rego)}`);
-          if (r.ok) { const d = await r.json(); priced = d.prices || {}; }
-        } catch { /* fall through to even split below */ }
-      }
-      const known = svcIds.map(id => priced?.[id]?.high).filter((n: any) => typeof n === 'number' && n > 0);
-      const knownSum = known.reduce((s: number, n: number) => s + n, 0);
-      const unknownCount = svcIds.length - known.length;
-      const remainder = Math.max(0, total - knownSum);
-      services = svcIds.map((id: string, i: number) => {
-        const fp = priced?.[id];
-        const known2 = typeof fp?.high === 'number' && fp.high > 0;
-        const unitPrice = known2 ? fp.high : (unknownCount > 0 ? remainder / unknownCount : 0);
-        return { name: svcNames[i], total: unitPrice, lines: known2 ? buildServiceBreakdown(id, fp) : [] };
-      });
-    }
-    const isPaid = job.payment_status === 'confirmed';
-    const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-    const logo = await fetchDataUrl('/torqued-logo.png');
-    if (logo) doc.addImage(logo, 'PNG', 15, 8, 52, 17.4);
-    doc.setFillColor(255, 24, 0); doc.rect(0, 30, 210, 2, 'F');
-    doc.setTextColor(21, 4, 2); doc.setFont('Helvetica', 'bold'); doc.setFontSize(11);
-    doc.text(isPaid ? 'TAX INVOICE' : 'QUOTE', 195, 16, { align: 'right' });
-    doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(80, 80, 80);
-    doc.text(`Ref #${(job.id || '').toUpperCase()}`, 195, 22, { align: 'right' });
-    doc.text(new Date(job.completed_at || job.date || Date.now()).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' }), 195, 27, { align: 'right' });
-
-    // Three-column header: WORKSHOP | CUSTOMER | VEHICLE
-    doc.setTextColor(21, 4, 2); doc.setFontSize(9.5);
-    doc.setFont('Helvetica', 'bold'); doc.text('WORKSHOP', 15, 44);
-    doc.setFont('Helvetica', 'normal');
-    const wLines = [profileData.name || 'Workshop', ...(profileData.address || '').split(',').slice(0, 3)].filter(Boolean);
-    wLines.forEach((l, i) => { doc.text(l.trim(), 15, 50 + i * 5); });
-
-    doc.setFont('Helvetica', 'bold'); doc.text('CUSTOMER', 85, 44);
-    doc.setFont('Helvetica', 'normal');
-    const custName = job.customer_name && job.customer_name !== job.vehicle_rego ? job.customer_name : '';
-    const custEmail = job.email || '';
-    const custPhone = job.customer_phone || qi.customerPhone || '';
-    let cy = 50;
-    if (custName) { doc.text(custName, 85, cy); cy += 5; }
-    if (custEmail) { doc.text(custEmail, 85, cy); cy += 5; }
-    if (custPhone) { doc.text(custPhone, 85, cy); }
-
-    doc.setFont('Helvetica', 'bold'); doc.text('VEHICLE', 155, 44);
-    doc.setFont('Helvetica', 'normal');
-    const rego = job.vehicle_rego || '';
-    const vehicleDesc = job.vehicle_label || (job.vehicle_make ? `${job.vehicle_year ? job.vehicle_year + ' ' : ''}${job.vehicle_make}${job.vehicle_model ? ' ' + job.vehicle_model : ''}`.trim() : '') || qi.vehicleLabel || '';
-    if (vehicleDesc) { doc.text(vehicleDesc, 155, 50); doc.text(rego, 155, 55); }
-    else if (rego) { doc.text(rego, 155, 50); }
-    if (job.mileage_in) doc.text(`${Number(job.mileage_in).toLocaleString()} km`, 155, vehicleDesc ? 60 : 55);
-
-    let y = 75;
-    doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(255, 24, 0);
-    doc.text('ITEMISED INVOICE', 15, y); doc.setDrawColor(226, 232, 240); doc.line(15, y + 2, 195, y + 2);
-    y += 9; doc.setFontSize(9); doc.setTextColor(21, 4, 2);
-    const row = (label: string, amt: string, bold = false) => { doc.setFont('Helvetica', bold ? 'bold' : 'normal'); doc.text(label, 15, y); if (amt) doc.text(amt, 195, y, { align: 'right' }); y += 6.5; };
-    const subRow = (label: string, amt: number) => {
-      doc.setFont('Helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(110, 110, 110);
-      doc.text(label, 20, y); doc.text(`$${Number(amt).toFixed(2)}`, 195, y, { align: 'right' });
-      y += 4.8; doc.setFontSize(9); doc.setTextColor(21, 4, 2);
-    };
-
-    if (services.length > 0) {
-      services.forEach((s) => {
-        row(s.name, `$${Number(s.total || 0).toFixed(2)}`, true);
-        (s.lines || []).forEach((ln) => subRow(ln.label, ln.amount));
-        y += 1.5;
-      });
-      otherList.forEach((o: any) => row(o.name, `$${Number(o.amount || 0).toFixed(2)}`));
-      if (qi.discount > 0) row('Discount', `-$${Number(qi.discount).toFixed(2)}`);
-    } else if (parts.length > 0 || labourTotal > 0) {
-      parts.forEach((p: any) => row(`${p.name}${p.qty && p.qty !== 1 ? '  x' + p.qty : ''}`, `$${((p.qty || 1) * (p.unitPrice || 0)).toFixed(2)}`));
-      if (labourTotal > 0) row(`Labour (${qi.labourHours}h @ $${qi.labourRate}/hr)`, `$${labourTotal.toFixed(2)}`);
-      otherList.forEach((o: any) => row(o.name, `$${Number(o.amount || 0).toFixed(2)}`));
-      if (qi.shopFee > 0) row('Workshop fee (freight, sundries & consumables)', `$${Number(qi.shopFee).toFixed(2)}`);
-      if (qi.discount > 0) row('Discount', `-$${Number(qi.discount).toFixed(2)}`);
-    } else {
-      const svcNames = (job.service_ids || []).map((id: string) => SERVICES.find(s => s.id === id)?.name || id);
-      svcNames.forEach((name: string) => row(name, ''));
-    }
-
-    y += 2; doc.setDrawColor(226, 232, 240); doc.line(15, y, 195, y); y += 7;
-    doc.setFontSize(12); doc.setTextColor(255, 24, 0); row(isPaid ? 'TOTAL PAID (GST incl.)' : 'TOTAL (GST incl.)', `$${total.toFixed(2)}`, true);
-    if (isPaid) { y += 1; doc.setTextColor(16, 185, 129); doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.text('PAID IN FULL', 15, y); y += 8; }
-
-    // Booking & payment
-    y += 4;
-    doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(255, 24, 0);
-    doc.text('BOOKING & PAYMENT', 15, y); doc.setDrawColor(226, 232, 240); doc.line(15, y + 2, 195, y + 2); y += 9;
-    doc.setFontSize(9);
-    const bRow = (label: string, val: string) => { doc.setFont('Helvetica', 'normal'); doc.setTextColor(120, 120, 120); doc.text(label, 15, y); doc.setTextColor(21, 4, 2); doc.text(val, 195, y, { align: 'right' }); y += 6; };
-    if (job.date) bRow('Drop-off', new Date(job.date).toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }));
-    if (job.payment_method) bRow('Payment method', PAY_METHOD_LABEL[job.payment_method] || (job.payment_method === 'torqued' ? 'Online via Torqued' : job.payment_method));
-    if (job.is_cold_quote) {
-      const ps = paySummary(job);
-      ps.ledger.filter((x: any) => !x.voided).forEach((x: any) => bRow(`${x.kind === 'deposit' ? 'Deposit' : x.kind === 'credit' ? 'Credit' : 'Payment'} (${PAY_METHOD_LABEL[x.method] || x.method}) ${x.at ? new Date(x.at).toLocaleDateString('en-NZ') : ''}`, `$${Number(x.amount).toFixed(2)}`));
-      if (ps.paid > 0 && ps.balance > 0) { bRow('Paid to date', `$${ps.paid.toFixed(2)}`); bRow('Balance due', `$${ps.balance.toFixed(2)}`); }
-    }
-    bRow('Payment status', isPaid ? 'PAID IN FULL' : (job.payment_status || 'Pending'));
-    if (qi.notes) { y += 4; doc.setFont('Helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(21, 4, 2); doc.text('Notes', 15, y); y += 5; doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(80, 80, 80); doc.splitTextToSize(String(qi.notes), 180).forEach((line: string) => { doc.text(line, 15, y); y += 4.5; }); }
-
-    doc.setFontSize(7.5); doc.setTextColor(150, 150, 150);
-    doc.text("Tax invoice provided via Torqued - NZ's smarter way to get your car sorted. Prices include 15% GST.", 15, 285);
-    doc.save(`Torqued-Invoice-${(job.id || '').toUpperCase()}.pdf`);
+    if (job.status === 'completed' || job.payment_status === 'confirmed') return accountInvoice(job, false);
+    try {
+      downloadBase64Pdf(await buildQuotePdf(rowToJobShape(job), quoteDataFromItems(job.quote_items, parseFloat(job.quoted_price ?? job.total_price) || 0)), `Torqued-Quote-${String(job.id).toUpperCase()}.pdf`);
+    } catch (e: any) { alert(`Couldn’t make the PDF: ${e?.message || 'please try again'}`); }
   };
 
   // ── Channels & quote status (shared by diary + Quotes section) ────────────
@@ -1159,83 +1071,49 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   // Build a branded, itemised quote PDF (logo + QR) and return base64.
   // Defaults to what's in the quote editor; pass `data` to render a stored quote.
+  // A logo the PDF can read: anything that isn't PNG or JPEG is redrawn as PNG.
+  const logoDataUrl = async (src: string): Promise<string | null> => {
+    const data = await fetchDataUrl(src);
+    if (!data || /^data:image\/(png|jpe?g)/.test(data)) return data;
+    return new Promise(resolve => {
+      const img = new Image();
+      img.onload = () => { const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; c.getContext('2d')!.drawImage(img, 0, 0); resolve(c.toDataURL('image/png')); };
+      img.onerror = () => resolve(null);
+      img.src = data;
+    });
+  };
   const buildQuotePdf = async (job: any, data?: QuoteData): Promise<string> => {
     const d: QuoteData = data ?? { parts: qParts, labourHours: qLabourHours, labourRate: qLabourRate, other: qOther, shopFee: qShopFee, discount: qDiscount, notes: qNotes, total: qTotal };
-    const dLabourTotal = (d.labourHours || 0) * (d.labourRate || 0);
-    const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-    const logo = await fetchDataUrl('/torqued-logo.png');
-    // QR deep-links straight to this quote's review-and-pay screen (quote pre-loaded)
-    const quoteUrl = `https://torqued.site/customer?quote=${encodeURIComponent(job.id)}`;
-    const qr = await fetchDataUrl('https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=' + encodeURIComponent(quoteUrl));
-
-    if (logo) doc.addImage(logo, 'PNG', 15, 8, 52, 17.4);
-    doc.setFillColor(255, 24, 0); doc.rect(0, 30, 210, 2, 'F');
-    doc.setTextColor(21, 4, 2); doc.setFont('Helvetica', 'bold'); doc.setFontSize(11);
-    doc.text('SERVICE QUOTE', 195, 16, { align: 'right' });
-    doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(80, 80, 80);
-    doc.text(`Ref #${(job.id || '').toUpperCase()}`, 195, 22, { align: 'right' });
-    doc.text(new Date().toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' }), 195, 27, { align: 'right' });
-
-    doc.setTextColor(21, 4, 2); doc.setFontSize(9.5);
-    doc.setFont('Helvetica', 'bold'); doc.text('WORKSHOP', 15, 44);
-    doc.setFont('Helvetica', 'normal'); doc.text(profileData.name || 'Torqued Workshop', 15, 50);
-    doc.text(profileData.address || '', 15, 55);
-    doc.setFont('Helvetica', 'bold'); doc.text('CUSTOMER', 115, 44);
-    doc.setFont('Helvetica', 'normal');
+    const row: any = allJobRows.find((r: any) => r.id === job.id);
+    const paid = row?.payment_status === 'confirmed';   // prepaid: the quote is now their invoice
+    const logo = profileData.profilePhotoUrl ? await logoDataUrl(profileData.profilePhotoUrl) : null;
+    const [fallbackLogo, qr] = await Promise.all([
+      logo ? Promise.resolve(null) : fetchDataUrl('/torqued-logo.png'),
+      fetchDataUrl(qrImageUrl(paid ? bookingLink(user!.id) : quoteLink(job.id))),
+    ]);
     const custName = job.customerName || job.customer_name || '';
-    const custEmail = job.email || job.customer_email || '';
-    const custPhone = job.phone || job.customer_phone || '';
-    if (custName) { doc.text(custName, 115, 50); }
-    if (custEmail) { doc.text(custEmail, 115, custName ? 55 : 50); }
-    if (custPhone) { doc.text(custPhone, 115, custName ? (custEmail ? 60 : 55) : 50); }
-
-    doc.setFont('Helvetica', 'bold'); doc.text('VEHICLE', 155, 44);
-    doc.setFont('Helvetica', 'normal');
-    const rego = job.vehicleRego || job.rego || job.vehicleId || job.reg || '';
     const vehicleDesc = job.vehicleLabel || (job.year && job.make ? `${job.year} ${job.make} ${job.vehicleModel || ''}`.trim() : '');
-    const mileage = job.mileage || job.odometer || null;
-    if (vehicleDesc) doc.text(vehicleDesc, 155, 50);
-    doc.text(rego, 155, vehicleDesc ? 55 : 50);
-    if (mileage) doc.text(`${Number(mileage).toLocaleString()} km`, 155, vehicleDesc ? 60 : 55);
-
-    let y = 68;
-    doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(255, 24, 0);
-    doc.text('ITEMISED QUOTE', 15, y); doc.setDrawColor(226, 232, 240); doc.line(15, y + 2, 195, y + 2);
-    y += 9; doc.setFontSize(9); doc.setTextColor(21, 4, 2);
-    const row = (label: string, amt: string, bold = false) => { doc.setFont('Helvetica', bold ? 'bold' : 'normal'); doc.text(label, 15, y); doc.text(amt, 195, y, { align: 'right' }); y += 6.5; };
-    d.parts.filter(p => p.name).forEach(p => row(`${p.name}  x${p.qty}`, `$${((p.qty || 0) * (p.unitPrice || 0)).toFixed(2)}`));
-    if (dLabourTotal > 0) row(`Labour (${d.labourHours}h @ $${d.labourRate}/hr)`, `$${dLabourTotal.toFixed(2)}`);
-    d.other.filter(o => o.name).forEach(o => row(o.name, `$${(o.amount || 0).toFixed(2)}`));
-    if (d.shopFee > 0) row('Workshop fee (freight, sundries & consumables)', `$${d.shopFee.toFixed(2)}`);
-    if (d.discount > 0) row('Discount', `-$${d.discount.toFixed(2)}`);
-    y += 2; doc.setDrawColor(226, 232, 240); doc.line(15, y, 195, y); y += 7;
-    doc.setFontSize(12); doc.setTextColor(255, 24, 0); row('TOTAL (GST incl.)', `$${d.total.toFixed(2)}`, true);
-
-    // Notes
-    if (d.notes.trim()) {
-      y += 4; doc.setFont('Helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(21, 4, 2); doc.text('Notes', 15, y);
-      y += 5; doc.setFont('Helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(80, 80, 80);
-      doc.splitTextToSize(d.notes.trim(), 180).forEach((line: string) => { doc.text(line, 15, y); y += 4.5; });
-    }
-
-    // QR + CTA — placed after notes; spill to a new page if less than 50mm remaining
-    const QR_BLOCK_H = 42; // 32mm image + padding
-    if (y + QR_BLOCK_H > 272) { doc.addPage(); y = 18; }
-    y += 8;
-    if (qr) doc.addImage(qr, 'PNG', 15, y, 32, 32);
-    doc.setTextColor(21, 4, 2); doc.setFont('Helvetica', 'bold'); doc.setFontSize(11);
-    doc.text('Book on your own terms with Torqued', 52, y + 10);
-    doc.setFont('Helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(100, 100, 100);
-    doc.text('Scan the QR code to accept this quote and book instantly.', 52, y + 16);
-    y += QR_BLOCK_H;
-    // Footer always at bottom of last page
-    const pageCount = (doc as any).internal.getNumberOfPages();
-    for (let i = 1; i <= pageCount; i++) {
-      doc.setPage(i);
-      doc.setFontSize(7.5); doc.setTextColor(150, 150, 150);
-      doc.text('Quote provided via Torqued — NZ\'s smarter way to get your car sorted. Prices include 15% GST.', 15, 290);
-    }
-
+    const rego = job.vehicleRego || job.rego || job.vehicleId || job.reg || '';
+    const km = Number(row?.mileage_out || row?.mileage_in || job.mileage || job.odometer) || 0;
+    const today = new Date().toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' });
+    const services = d.parts.filter((p: any) => p.lines?.length).map((p: any) => ({ name: p.name, lines: p.lines }));
+    const doc = renderDocument(new jsPDF({ unit: 'mm', format: 'a4', compress: true }), {
+      title: paid ? 'TAX INVOICE' : 'SERVICE QUOTE',
+      meta: [['Ref', String(job.id || '').toUpperCase()], ['Date', today]],
+      logo, fallbackLogo,
+      workshop: [profileData.name || 'Workshop', profileData.address, profileData.phone, profileData.nzbn ? `NZBN ${profileData.nzbn}` : ''].filter(Boolean) as string[],
+      customer: [custName, job.email || job.customer_email, job.phone || job.customer_phone].filter(Boolean),
+      vehicle: [vehicleDesc === rego ? '' : vehicleDesc, rego, km ? `Odometer: ${km.toLocaleString('en-NZ')} km` : ''].filter(Boolean),
+      itemsHeading: paid ? 'ITEMISED INVOICE' : 'ITEMISED QUOTE',
+      items: quoteItemLines({ ...d, services }),
+      totals: paid
+        ? [['Subtotal excl. GST', money(d.total - d.total * 3 / 23)], ['GST (15%)', money(d.total * 3 / 23)], ['Total (GST incl.)', money(d.total), true]]
+        : [['Total (GST incl.)', money(d.total), true]],
+      stamp: paid ? 'PAID IN FULL' : null,
+      notes: [{ title: 'Notes', text: d.notes || '' }, { title: 'Comments & recommendations', text: row?.quote_items?.meta?.recommendations || '' }],
+      qr: { image: qr, text: paid ? `Scan to book your next visit with ${profileData.name || 'us'}.` : 'Scan the QR code to accept this quote and book instantly.' },
+      footer: `${paid ? 'Tax invoice' : 'Quote'} issued via Torqued. Prices include 15% GST.`,
+    });
     return doc.output('datauristring').split(',')[1];
   };
   const [mechResendCooldown, setMechResendCooldown] = useState(0);
@@ -1633,7 +1511,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
   const [showColdQuote, setShowColdQuote] = useState(false);
   const [coldBusy, setColdBusy] = useState(false);
-  const [coldForm, setColdForm] = useState<{ customerName: string; email: string; phone: string; rego: string; make: string; model: string; description: string; date: string; channel: 'phone' | 'walk_in' }>({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '' });
+  const [coldForm, setColdForm] = useState<{ customerName: string; email: string; phone: string; rego: string; make: string; model: string; description: string; date: string }>({ customerName: '', email: '', phone: '', rego: '', make: '', model: '', description: '', date: '' });
 
   // OTP / service history access states
   type HistoryAccessState = 'idle' | 'checking' | 'no_account' | 'prior_booking' | 'needs_otp' | 'otp_sent' | 'already_sent' | 'no_email' | 'entering_code' | 'verifying' | 'granted' | 'error';
@@ -1643,6 +1521,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [histOtpExpiry, setHistOtpExpiry] = useState<string | null>(null);
   const [unlockedHistory, setUnlockedHistory] = useState<{ imported: any[]; torquedJobs: any[] } | null>(null);
   const [coldRegoLookedUp, setColdRegoLookedUp] = useState(false);
+  useEffect(() => { setColdJobs([]); }, [coldForm.rego, coldForm.make, coldForm.model, showColdQuote]);
 
   // The owner reads the 6-digit code from their email → unlock straight away.
   const unlockHistoryWithCode = async () => {
@@ -1727,6 +1606,31 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [deliveredParts, setDeliveredParts] = useState<DeliveryItem[]>([]);
   const [isAddingPart, setIsAddingPart] = useState(false);
   const [newPart, setNewPart] = useState<Partial<InventoryPart>>({ name: '', quantity: 0, unitPrice: 0, unit: 'each' });
+  const [editingPartId, setEditingPartId] = useState<string | null>(null);
+  const closePartForm = () => { setIsAddingPart(false); setEditingPartId(null); setNewPart({ name: '', quantity: 0, unitPrice: 0, unit: 'each' }); };
+  const openPartEditor = (part: InventoryPart) => {
+    setEditingPartId(part.id); setNewPart({ ...part }); setIsAddingPart(true);
+    setTimeout(() => document.getElementById('part-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+  };
+  const savePartEdit = async () => {
+    const before = parts.find(p => p.id === editingPartId);
+    if (!before || !user || !newPart.name?.trim()) return;
+    // Only what changed is sent, so a stock level used on a job meanwhile isn't overwritten.
+    const changed: Record<string, any> = {};
+    for (const key of ['name', 'quantity', 'unitPrice', 'categoryId', 'spec', 'unit', 'supplier', 'sellPriceInclGst'] as const) {
+      if ((newPart[key] ?? null) !== (before[key] ?? null)) changed[key] = newPart[key] ?? null;
+    }
+    closePartForm();
+    if (!Object.keys(changed).length) return;
+    setParts(prev => prev.map(p => p.id === before.id ? { ...p, ...changed } : p));
+    try {
+      const r = await mechanicFetch(`/api/mechanic/parts/${before.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mechanicId: user.id, ...changed }) });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'please try again');
+    } catch (err: any) {
+      setParts(prev => prev.map(p => p.id === before.id ? before : p));
+      alert(`Couldn’t save the part: ${err?.message || 'please try again'}`);
+    }
+  };
   const [bookingLinkCopied, setBookingLinkCopied] = useState(false);
   const [profileData, setProfileData] = useState({
     name: '',
@@ -2102,16 +2006,16 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const renderParts = () => (
     <div className="space-y-6">
       <div className="flex justify-end items-center">
-        <Button onClick={() => setIsAddingPart(true)} className="flex items-center gap-2">
+        <Button onClick={() => { closePartForm(); setIsAddingPart(true); }} className="flex items-center gap-2">
           <Plus size={18} /> Add Part
         </Button>
       </div>
 
       {isAddingPart && (
         <Card className="p-6 border-torqued-red/20 bg-card space-y-4">
-          <div className="flex justify-between items-center">
-            <h3 className="text-xl font-bold text-foreground">Add New Part</h3>
-            <button onClick={() => setIsAddingPart(false)}><X size={20} className="text-muted hover:text-foreground" /></button>
+          <div id="part-form" className="flex justify-between items-center scroll-mt-24">
+            <h3 className="text-xl font-bold text-foreground">{editingPartId ? 'Edit part' : 'Add New Part'}</h3>
+            <button onClick={closePartForm} aria-label="Close"><X size={20} className="text-muted hover:text-foreground" /></button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <Input
@@ -2180,6 +2084,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           </div>
           <div className="flex gap-3">
             <Button className="flex-1" onClick={() => {
+              if (editingPartId) { savePartEdit(); return; }
               if (newPart.name && user) {
                 // Optimistic UI update
                 const tempId = crypto.randomUUID();
@@ -2216,8 +2121,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                     alert(`Failed to save part: ${err?.message || 'please try again'}`);
                   });
               }
-            }}>Save to Inventory</Button>
-            <Button variant="outline" onClick={() => setIsAddingPart(false)}>Cancel</Button>
+            }}>{editingPartId ? 'Save changes' : 'Save to Inventory'}</Button>
+            <Button variant="outline" onClick={closePartForm}>Cancel</Button>
           </div>
         </Card>
       )}
@@ -2267,7 +2172,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   {po.forRego && <p className="text-[10px] text-muted uppercase tracking-widest">For {po.forRego}</p>}
                 </div>
                 <div className="flex gap-2">
-                  <button onClick={() => { setIsAddingPart(true); setNewPart({ name: po.name, quantity: po.qty, unitPrice: 0 }); savePartsToOrder(partsToOrder.filter(x => x.id !== po.id)); }} className="text-[10px] font-bold text-torqued-red underline">Received → add to stock</button>
+                  <button onClick={() => { setEditingPartId(null); setIsAddingPart(true); setNewPart({ name: po.name, quantity: po.qty, unitPrice: 0 }); savePartsToOrder(partsToOrder.filter(x => x.id !== po.id)); }} className="text-[10px] font-bold text-torqued-red underline">Received → add to stock</button>
                   <button onClick={() => savePartsToOrder(partsToOrder.filter(x => x.id !== po.id))} className="text-muted hover:text-torqued-red"><X size={14} /></button>
                 </div>
               </div>
@@ -2386,9 +2291,15 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 </td>
                 <td className="px-6 py-4 font-bold text-foreground">{formatCurrency(part.quantity * part.unitPrice)}</td>
                 <td className="px-6 py-4 text-right">
-                  <div className="flex justify-end gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                    <button
+                  <div className="flex justify-end gap-1">
+                    <button type="button" aria-label={`Edit ${part.name}`} title="Edit" onClick={() => openPartEditor(part)}
+                      className="p-2 hover:bg-background rounded-lg text-muted hover:text-foreground">
+                      <PenSquare size={16} />
+                    </button>
+                    <button type="button" aria-label={`Delete ${part.name}`} title="Delete"
                       onClick={() => {
+                        if (!window.confirm(`Delete ${part.name} from your inventory?`)) return;
+                        if (editingPartId === part.id) closePartForm();
                         setParts(prev => prev.filter(p => p.id !== part.id));
                         mechanicFetch(`/api/mechanic/parts/${part.id}?mechanicId=${user?.id}`, { method: 'DELETE' })
                           .catch(() => {});
@@ -2686,7 +2597,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               {profileData.address && (
                 <p className="text-sm text-muted font-medium">{profileData.address}</p>
               )}
-              <p className="text-[10px] text-muted">Click the square to add your logo (512×512px suggested). It shows on your booking link.</p>
+              <p className="text-[10px] text-muted">Click the square to add your logo (512×512px suggested). It shows on your booking link, quotes and invoices.</p>
             </div>
             <div className="flex gap-2 w-full sm:w-auto">
               <div className="text-left sm:text-right mr-4">
@@ -5008,6 +4919,19 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   // Wait for auth + onboarding-status to fully resolve before deciding what to render —
   // otherwise the paywall/login gate below briefly flashes while userProfile/onboardingComplete
   // are still their initial null values.
+  if (user && accountError && onboardingComplete === null) {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-card border border-border rounded-3xl p-8 space-y-4 text-center shadow-xl">
+          <h2 className="text-2xl font-black tracking-tight">We couldn’t load your workshop</h2>
+          <p className="text-sm text-muted">Nothing has changed. Check your connection and try again.</p>
+          <Button fullWidth className="bg-torqued-red text-white" onClick={() => { setAccountError(false); setAccountTry(n => n + 1); }}>Try again</Button>
+          <button type="button" className="text-sm text-muted underline" onClick={() => logout()}>Sign out</button>
+        </div>
+      </div>
+    );
+  }
+
   if (!isAuthReady || (user && onboardingComplete === null)) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -5023,12 +4947,23 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const obInput = "w-full bg-card border border-border rounded-xl px-4 h-12 text-sm text-foreground placeholder:text-muted focus:outline-none focus:border-torqued-red";
     const obLabel = "text-[10px] font-black uppercase tracking-widest text-muted block mb-1";
     const OB_STEPS = 5;
+    const STEP_NAMES = ['Email', 'Workshop', 'Payouts', 'Plan', 'Agreement'];
+    const nzbnDigits = ob.nzbn.replace(/\D/g, '');
+    const missing = [
+      !ob.name.trim() && 'workshop name',
+      nzbnDigits.length !== 13 && 'a 13-digit NZBN',
+      !String(ob.years_in_trade).trim() && 'years in trade',
+      !ob.address.trim() && 'address',
+      !ob.phone.trim() && 'phone',
+      !ob.owner_name.trim() && 'owner name',
+      !ob.bio.trim() && 'a description',
+    ].filter(Boolean) as string[];
     return (
       <div className="min-h-screen bg-background text-foreground flex items-center justify-center p-4">
         <div className="w-full max-w-lg bg-card border border-border rounded-3xl p-8 space-y-6 shadow-xl">
           <div className="flex items-center justify-between">
             <Logo />
-            <span className="text-[10px] font-black uppercase tracking-widest text-muted">Step {obStep + 1} of {OB_STEPS}</span>
+            <span className="text-[10px] font-black uppercase tracking-widest text-muted">Step {obStep + 1} of {OB_STEPS} · {STEP_NAMES[obStep]}</span>
           </div>
           <div className="h-1.5 bg-border rounded-full overflow-hidden"><div className="h-full bg-torqued-red transition-all" style={{ width: `${((obStep + 1)/OB_STEPS)*100}%` }} /></div>
 
@@ -5060,7 +4995,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   </div>
                   {obOtpError && <p className="text-xs text-torqued-red">{obOtpError}</p>}
                   <div className="flex gap-3">
-                    <Button variant="outline" className="border-border text-white" disabled={obOtpLoading} onClick={async () => {
+                    <Button variant="outline" className="border-border text-foreground" disabled={obOtpLoading} onClick={async () => {
                       setObOtpLoading(true); setObOtpError('');
                       try {
                         const r = await mechanicFetch('/api/mechanic/send-email-otp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: obEmail, mechanicId: user.id }) });
@@ -5091,8 +5026,25 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           {obStep === 1 && (
             <div className="space-y-4">
               <div><h2 className="text-2xl font-black tracking-tight">Workshop Details</h2><p className="text-sm text-muted">Tell us about your business.</p></div>
-              <div><label className={obLabel}>Trading / Workshop Name <span className="text-torqued-red">*</span></label><input className={obInput} placeholder="e.g. Smith's Auto" value={ob.name} onChange={e=>setOb({...ob,name:e.target.value})} /></div>
-              <div><label className={obLabel}>Legal Name (if different from trading name)</label><input className={obInput} placeholder="Leave blank if same as above" value={ob.legal_name} onChange={e=>setOb({...ob,legal_name:e.target.value})} /></div>
+              <label className="flex items-center gap-4 cursor-pointer">
+                <span className="w-16 h-16 shrink-0 rounded-2xl border border-dashed border-border bg-background flex items-center justify-center overflow-hidden text-muted">
+                  {obLogo ? <img src={obLogo} alt="Your logo" className="w-full h-full object-contain bg-white" /> : <Camera size={20} />}
+                </span>
+                <span>
+                  <span className="block text-sm font-bold text-foreground">{obLogoBusy ? 'Uploading…' : obLogo ? 'Change your logo' : 'Add your logo'}</span>
+                  <span className="block text-xs text-muted">Optional. Shown on your booking page, quotes and invoices.</span>
+                </span>
+                <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" disabled={obLogoBusy} onChange={async e => {
+                  const file = e.target.files?.[0]; e.target.value = '';
+                  if (!file) return;
+                  setObLogoBusy(true); setObError('');
+                  try { setObLogo(await uploadWorkshopLogo(file)); } catch (err: any) { setObError(err?.message || 'Could not upload the image.'); }
+                  finally { setObLogoBusy(false); }
+                }} />
+              </label>
+              {obError && <p role="alert" className="text-xs text-torqued-red font-semibold">{obError}</p>}
+              <div><label className={obLabel}>Workshop name <span className="text-torqued-red">*</span></label><input className={obInput} placeholder="e.g. Smith's Auto" value={ob.name} onChange={e=>setOb({...ob,name:e.target.value})} /></div>
+              <div><label className={obLabel}>Legal name, if different</label><input className={obInput} placeholder="Leave blank if same as above" value={ob.legal_name} onChange={e=>setOb({...ob,legal_name:e.target.value})} /></div>
               <div className="grid grid-cols-2 gap-3">
                 <div><label className={obLabel}>NZBN <span className="text-torqued-red">*</span></label><input className={obInput} placeholder="13-digit NZBN" value={ob.nzbn} onChange={e=>setOb({...ob,nzbn:e.target.value})} /></div>
                 <div><label className={obLabel}>Years in Trade <span className="text-torqued-red">*</span></label><input type="number" className={obInput} placeholder="e.g. 12" value={ob.years_in_trade} onChange={e=>setOb({...ob,years_in_trade:e.target.value})} /></div>
@@ -5118,7 +5070,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 {addrSuggestions.length > 0 && (
                   <div className="absolute z-50 left-0 right-0 top-full mt-1 bg-card border border-border rounded-xl overflow-hidden shadow-2xl">
                     {addrSuggestions.map((s, i) => (
-                      <button key={i} type="button" className="w-full text-left px-4 py-2.5 text-sm text-white hover:bg-muted/20 border-b border-border last:border-0"
+                      <button key={i} type="button" className="w-full text-left px-4 py-2.5 text-sm text-foreground hover:bg-muted/20 border-b border-border last:border-0"
                         onClick={() => { setOb({...ob, address: s.display_name}); setAddrSuggestions([]); }}>
                         {s.display_name}
                       </button>
@@ -5129,14 +5081,15 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               <div><label className={obLabel}>Workshop Phone <span className="text-torqued-red">*</span></label><input className={obInput} value={ob.phone} onChange={e=>setOb({...ob,phone:e.target.value})} /></div>
               <div className="grid grid-cols-2 gap-3">
                 <div><label className={obLabel}>Owner Name <span className="text-torqued-red">*</span></label><input className={obInput} value={ob.owner_name} onChange={e=>setOb({...ob,owner_name:e.target.value})} /></div>
-                <div><label className={obLabel}>Owner Contact Number</label><input className={obInput} value={ob.owner_phone} onChange={e=>setOb({...ob,owner_phone:e.target.value})} /></div>
+                <div><label className={obLabel}>Owner phone</label><input className={obInput} value={ob.owner_phone} onChange={e=>setOb({...ob,owner_phone:e.target.value})} /></div>
               </div>
               <div>
-                <label className={obLabel}>About You & Your Expertise <span className="text-torqued-red">*</span> <span className="text-muted ml-1">(up to 250 words)</span></label>
-                <textarea className="w-full bg-card border border-border rounded-xl px-4 py-3 text-sm text-white placeholder:text-muted focus:outline-none focus:border-torqued-red resize-none" rows={4}
-                  placeholder="In 250 words or less, tell us about yourself and your expertise / specialties…"
-                  value={ob.bio} onChange={e => { const words = e.target.value.split(/\s+/).filter(Boolean); if (words.length <= 250) setOb({...ob, bio: e.target.value}); }} />
-                <p className="text-[10px] text-muted mt-1">{ob.bio.split(/\s+/).filter(Boolean).length} / 250 words</p>
+                <label className={obLabel}>Workshop description <span className="text-torqued-red">*</span></label>
+                <p className="text-xs text-muted mb-1">Customers see this on your booking page.</p>
+                <textarea className="w-full bg-card border border-border rounded-xl px-4 py-3 text-sm text-foreground placeholder:text-muted focus:outline-none focus:border-torqued-red resize-none" rows={4}
+                  placeholder="Who you are, what you work on and what you’re good at…"
+                  value={ob.bio} onChange={e => { const words = e.target.value.split(/\s+/).filter(Boolean); if (words.length <= 200) setOb({...ob, bio: e.target.value}); }} />
+                <p className="text-[10px] text-muted mt-1">{ob.bio.split(/\s+/).filter(Boolean).length} / 200 words</p>
               </div>
               <div className="bg-card border border-border rounded-xl p-4 space-y-2">
                 <div className="flex items-center justify-between gap-3">
@@ -5159,9 +5112,10 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 )}
               </div>
               <div className="flex gap-3">
-                <Button variant="outline" className="border-border text-white" onClick={()=>setObStep(0)}>Back</Button>
-                <Button fullWidth className="bg-torqued-red text-white" disabled={!ob.name || !ob.nzbn || !ob.years_in_trade || !ob.address || !ob.phone || !ob.owner_name || !ob.bio} onClick={()=>setObStep(2)}>Continue</Button>
+                <Button variant="outline" className="border-border text-foreground" onClick={()=>setObStep(0)}>Back</Button>
+                <Button fullWidth className="bg-torqued-red text-white" disabled={!!missing.length} onClick={()=>{ setObError(''); setOb({ ...ob, nzbn: nzbnDigits }); setObStep(2); }}>Continue</Button>
               </div>
+              {!!missing.length && <p className="text-xs text-muted">Still needed: {missing.join(', ')}.</p>}
             </div>
           )}
 
@@ -5171,7 +5125,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               <div><label className={obLabel}>Legal account name</label><input className={obInput} autoComplete="off" placeholder="As shown on your bank statement" value={obBank.name} onChange={e=>setObBank({...obBank,name:e.target.value})} /></div>
               <div><label className={obLabel}>NZ bank account number</label><input className={obInput} inputMode="numeric" autoComplete="off" placeholder="00-0000-0000000-00" value={obBank.number} onChange={e=>setObBank({...obBank,number:e.target.value})} /></div>
               {obError && <p role="alert" className="text-xs text-torqued-red font-semibold">{obError}</p>}
-              <div className="flex gap-3"><Button variant="outline" className="border-border text-white" onClick={()=>{setObError('');setObStep(1);}}>Back</Button><Button fullWidth className="bg-torqued-red text-white" disabled={obSaving} onClick={async()=>{
+              <div className="flex gap-3"><Button variant="outline" className="border-border text-foreground" onClick={()=>{setObError('');setObStep(1);}}>Back</Button><Button fullWidth className="bg-torqued-red text-white" disabled={obSaving} onClick={async()=>{
                 setObError('');
                 if (obBank.name.trim() || obBank.number.trim()) {
                   setObSaving(true);
@@ -5199,19 +5153,19 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <p className="text-[10px] text-muted mt-1">No commission on any job. Launch offer: 50% off months 1–3, 25% off months 4–6.</p>
               </div>
               <div className="grid grid-cols-3 gap-3">
-                <div><label className={obLabel}>Labour $/hr</label><input type="number" className={obInput} value={ob.labour_rate||''} onChange={e=>setOb({...ob,labour_rate:parseFloat(e.target.value)||0})} /></div>
+                <div><label className={obLabel}>Labour $/hr incl. GST</label><input type="number" className={obInput} value={ob.labour_rate||''} onChange={e=>setOb({...ob,labour_rate:parseFloat(e.target.value)||0})} /></div>
                 <div><label className={obLabel}>Technicians</label><input type="number" className={obInput} value={ob.technicians||''} onChange={e=>setOb({...ob,technicians:parseInt(e.target.value)||1})} /></div>
                 <div><label className={obLabel}>Parts lead (days)</label><input type="number" className={obInput} value={ob.parts_lead_days||''} onChange={e=>setOb({...ob,parts_lead_days:parseInt(e.target.value)||1})} /></div>
               </div>
               <div>
                 <label className={obLabel}>Subscription Start Date <span className="text-torqued-red">*</span></label>
                 <input type="date" className={obInput} value={ob.billing_start_date} onChange={e=>setOb({...ob,billing_start_date:e.target.value})}
-                  min={new Date().toISOString().slice(0,10)} />
+                  min={localISO(new Date())} />
                 <p className="text-[10px] text-muted mt-1">You can configure your profile and add parts before this date. You'll be listed and able to accept jobs from this date onwards.</p>
               </div>
               {obSaving && <p className="text-xs text-muted">Saving…</p>}
               <div className="flex gap-3">
-                <Button variant="outline" className="border-border text-white" onClick={()=>setObStep(2)}>Back</Button>
+                <Button variant="outline" className="border-border text-foreground" onClick={()=>setObStep(2)}>Back</Button>
                 <Button fullWidth className="bg-torqued-red text-white" disabled={obSaving || !ob.billing_start_date} onClick={()=>setObStep(4)}>Continue to Subscription</Button>
               </div>
             </div>
@@ -5244,7 +5198,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               {obSaving && <p className="text-xs text-muted">Processing…</p>}
               {obError && <p className="text-xs text-torqued-red font-semibold">{obError}</p>}
               <div className="flex gap-3">
-                <Button variant="outline" className="border-border text-white" onClick={()=>setObStep(3)}>Back</Button>
+                <Button variant="outline" className="border-border text-foreground" onClick={()=>setObStep(3)}>Back</Button>
                 <Button fullWidth className="bg-torqued-red text-white" disabled={obSaving || !ob.owner_name} onClick={async()=>{
                   setObSaving(true);
                   setObError('');
@@ -5264,6 +5218,9 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         body: JSON.stringify({ mechanicId: user.id, pdfBase64, email: user.email, workshopName: ob.legal_name || ob.name, ownerName: ob.owner_name }),
                       });
                     } catch (e) { console.error('Contract email failed (non-blocking):', e); }
+                    try { localStorage.removeItem(`torqued_onboarding_${user.id}`); } catch {}
+                    // The portal loaded before these existed; show them without a reload.
+                    setProfileData(p => ({ ...p, name: ob.name || p.name, address: ob.address || p.address, phone: ob.phone || p.phone, bio: ob.bio || p.bio, nzbn: ob.nzbn || p.nzbn, profilePhotoUrl: obLogo || p.profilePhotoUrl }));
                     setOnboardingComplete(true);
                     setAgreementSigned(true);
                   } catch (e: any) {
@@ -5274,6 +5231,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               <p className="text-[10px] text-muted text-center">By clicking above, you confirm you have authority to sign on behalf of {ob.legal_name || ob.name} and agree to the Torqued Mechanic Agreement. A PDF copy will be emailed to you.</p>
             </div>
           )}
+          <p className="text-center text-xs text-muted">Signed in as {user.email} · <button type="button" className="underline" onClick={() => logout()}>Sign out</button></p>
         </div>
       </div>
     );
@@ -5936,6 +5894,10 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               </div>
             )}
 
+            <PricedJobs rego={coldForm.rego} make={coldForm.make} model={coldForm.model} mechanicId={user?.id || ''}
+              selected={coldJobs.map(j => j.id)}
+              onToggle={job => setColdJobs(list => list.some(j => j.id === job.id) ? list.filter(j => j.id !== job.id) : [...list, job])} />
+
             <textarea value={coldForm.description} onChange={e => setColdForm(c => ({ ...c, description: e.target.value }))} rows={2} placeholder="Work required / notes" className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm text-foreground resize-none" />
             <div className="space-y-1">
               <label className="block text-xs font-semibold uppercase tracking-wide text-muted">Drop-off date & time (optional — books it straight into My Jobs & the diary)</label>
@@ -5961,6 +5923,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   };
                   const newRow = d.row ? { ...fallbackRow, ...d.row, vehicle_label: fallbackRow.vehicle_label, vehicle_make: coldForm.make || null, vehicle_model: coldForm.model || null } : fallbackRow;
                   upsertRow(newRow);
+                  pendingJobsRef.current = coldJobs; setColdJobs([]);
                   openQuoteEditor({ ...rowToJobShape(newRow), model: `${coldForm.make} ${coldForm.model}`.trim() || coldForm.rego, services: [] }, newRow);
                 } catch { alert('Could not create cold quote.'); }
                 finally { setColdBusy(false); }
@@ -6095,6 +6058,11 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                       </div>
                     )}
 
+                    <section className={UI_CARD} aria-label="Priced jobs">
+                      <PricedJobs rego={quoteJob.rego || quoteJob.reg || row?.vehicle_rego} make={row?.vehicle_make} model={row?.vehicle_model} mechanicId={user?.id || ''}
+                        selected={qParts.filter(p => p.job).map(p => p.job!)} onToggle={togglePricedJob} />
+                    </section>
+
                     <section className={UI_CARD} aria-label="Parts">
                       <div className="flex items-center justify-between gap-3 flex-wrap">
                         <h4 className={UI_HEAD}>Parts</h4>
@@ -6128,11 +6096,12 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                               <input aria-label={`Part ${i + 1} unit price`} type="number" min={0} step="0.01" value={p.unitPrice||''} onChange={e => { const n=[...qParts]; n[i]={...p,unitPrice:parseFloat(e.target.value)||0}; setQParts(n); }} placeholder="$ each" className={UI_INPUT} />
                               <span className="hidden sm:block text-right text-sm font-semibold tabular-nums">{formatCurrency((p.qty || 0) * (p.unitPrice || 0))}</span>
                               <div className="flex items-center justify-end gap-1">
-                                <button onClick={() => aiLookupPart(i)} disabled={partLookupBusy===i} title="Look up price (NZ suppliers)" aria-label="Look up price with AI" className="h-10 px-2.5 rounded-lg text-xs font-bold text-torqued-red hover:bg-torqued-red/5">{partLookupBusy===i?'…':'AI'}</button>
+                                {!p.job && <button onClick={() => aiLookupPart(i)} disabled={partLookupBusy===i} title="Look up price (NZ suppliers)" aria-label="Look up price with AI" className="h-10 px-2.5 rounded-lg text-xs font-bold text-torqued-red hover:bg-torqued-red/5">{partLookupBusy===i?'…':'AI'}</button>}
                                 <button onClick={() => setQParts(qParts.filter((_,j)=>j!==i))} aria-label="Remove part" className="h-10 w-10 rounded-lg flex items-center justify-center text-muted hover:text-torqued-red hover:bg-torqued-red/5"><Trash2 size={16} /></button>
                               </div>
                             </div>
-                            {p.name.trim() && (
+                            {p.job && !!p.lines?.length && <p className="pl-1 text-xs text-muted">Includes {p.lines.map(l => l.label).join(', ')}</p>}
+                            {p.name.trim() && !p.job && (
                               <div className="flex items-center gap-2 pl-1 text-xs">
                                 {inStock
                                   ? <span className="font-semibold text-emerald-600">✓ In stock ({stk})</span>
@@ -6703,7 +6672,14 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 </section>
 
                 <section className="space-y-2">
-                  <p className="text-sm font-bold text-foreground">3. Send</p>
+                  <label htmlFor="co-notes" className="text-sm font-bold text-foreground block">3. Comments &amp; recommendations <span className="font-normal text-muted">(optional)</span></label>
+                  <textarea id="co-notes" value={checkoutNotes} onChange={e => setCheckoutNotes(e.target.value)} rows={3} maxLength={1500}
+                    placeholder="Printed on the invoice, e.g. rear pads are due at the next service"
+                    className="w-full bg-card border border-border rounded-xl px-3 py-2.5 text-sm text-foreground focus:outline-none focus:border-torqued-red resize-y" />
+                </section>
+
+                <section className="space-y-2">
+                  <p className="text-sm font-bold text-foreground">4. Send</p>
                   {check(checkoutSendInvoice, setCheckoutSendInvoice,
                     <>Email the invoice to {invoiceTo}{bt ? <span className="font-normal text-muted"> (bill to)</span> : null}</>,
                     invoiceEmail ? `${invoiceEmail} · tax invoice PDF${bt && ps ? ` for ${formatCurrency(ps.accountShare)}` : ''}` : 'No email on file — download the PDF instead',
@@ -6711,10 +6687,6 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   {check(checkoutNotify, setCheckoutNotify,
                     <>Tell {custName} their car is ready<span className="font-normal text-muted"> (ship to)</span></>,
                     custEmail ? `${custEmail}${row?.customer_phone ? ` · ${row.customer_phone}` : ''} · includes a review link` : 'No email on file — give them a call')}
-                  {checkoutNotify && (
-                    <textarea value={checkoutNotes} onChange={e => setCheckoutNotes(e.target.value)} rows={2} placeholder="Note for the customer (optional) — e.g. rear pads due next service"
-                      className="w-full bg-card border border-border rounded-xl px-3 py-2.5 text-sm text-foreground focus:outline-none focus:border-torqued-red resize-none" />
-                  )}
                 </section>
 
                 {row && ps && !ps.online && ps.customerBalance > 0 && (

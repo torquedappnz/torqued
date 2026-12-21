@@ -9,6 +9,7 @@ import { jsPDF } from 'jspdf';
 import { faultCodeMeaning } from './src/lib/faultCodes.js';
 import { payoutRoutes } from './src/server/payoutRoutes.js';
 import { importRoutes } from './src/server/importRoutes.js';
+import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink } from './src/lib/documents.js';
 import { every } from './src/server/shared.js';
 import { mergeImported } from './src/lib/migration/merge.js';
 import { phone as nzPhone } from './src/lib/migration/normalise.js';
@@ -1212,6 +1213,26 @@ app.get('/api/quote/:bookingId', async (req, res) => {
   }
 });
 
+// GET /api/quote/:bookingId/pdf — the quote link's download. A paid or finished job is a tax invoice.
+app.get('/api/quote/:bookingId/pdf', async (req, res) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const { data: b } = await supabase.from('bookings').select('*').eq('id', req.params.bookingId).maybeSingle();
+    if (!b || !b.mechanic_id) return res.status(404).json({ error: 'Not found' });
+    const s = paymentSummary(b);
+    const invoice = b.status !== 'cancelled' && (b.status === 'completed' || b.payment_status === 'confirmed' || (s.total > 0 && !(s.balance > 0)));
+    const meta = b.quote_items?.meta || {};
+    const pdf = await buildBookingPdf(supabase, b, { invoice, isPublic: true, billTo: meta.billTo && !(s.customerShare > 0) ? meta.billTo : null, invoiceNo: meta.invoiceNo, dueDate: meta.invoiceDue });
+    res.set({ 'Content-Type': 'application/pdf', 'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="Torqued-${invoice ? 'Invoice' : 'Quote'}-${String(b.id).replace(/[^\w-]/g, '')}.pdf"` });
+    res.send(pdf);
+  } catch (err) {
+    console.error('[quote/pdf]', err);
+    res.status(500).json({ error: 'Could not create the PDF' });
+  }
+});
+
 // GET /api/customer/bookings — all bookings for the signed-in customer. Single source of truth.
 app.get('/api/customer/bookings', requireCustomer, async (req, res) => {
   try {
@@ -1458,7 +1479,7 @@ app.post('/api/mechanic/parts', async (req, res) => {
 app.patch('/api/mechanic/parts/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { mechanicId, quantity, unitPrice, description, minStockLevel, categoryId, spec, unit, supplier, sellPriceInclGst } = req.body;
+    const { mechanicId, name, quantity, unitPrice, description, minStockLevel, categoryId, spec, unit, supplier, sellPriceInclGst } = req.body;
     if (!mechanicId) return res.status(400).json({ error: 'mechanicId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(503).json({ error: 'DB unavailable' });
@@ -1470,6 +1491,7 @@ app.patch('/api/mechanic/parts/:id', async (req, res) => {
     }
 
     const updates: any = {};
+    if (typeof name === 'string' && name.trim()) updates.name = name.trim();
     if (quantity !== undefined) updates.quantity = Number(quantity);
     if (unitPrice !== undefined) updates.unit_price = parseFloat(unitPrice);
     if (description !== undefined) updates.description = description;
@@ -1485,6 +1507,7 @@ app.patch('/api/mechanic/parts/:id', async (req, res) => {
     // Pre-migration 056: retry without the new columns if they don't exist yet.
     if (error && /category_id|spec|unit|supplier|sell_price_incl_gst/.test(error.message || '')) {
       const coreUpdates: any = {};
+      if (updates.name) coreUpdates.name = updates.name;
       if (quantity !== undefined) coreUpdates.quantity = updates.quantity;
       if (unitPrice !== undefined) coreUpdates.unit_price = updates.unit_price;
       if (description !== undefined) coreUpdates.description = updates.description;
@@ -3843,73 +3866,106 @@ app.post('/api/mechanic/schedule-quote', async (req, res) => {
   }
 });
 
-// Tax invoice PDF (server side) — itemised, with bill-to, terms and due date.
-function buildTaxInvoicePdf(o: { row: any; ctx: any; mech: any; billTo: any; dueDate: string | null; invoiceNo: string; summary: ReturnType<typeof paymentSummary> }): Buffer {
-  const { row, ctx, mech, billTo, dueDate, invoiceNo, summary } = o;
-  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-  const F = 'helvetica';
-  doc.setFillColor(255, 24, 0); doc.rect(0, 0, 210, 3, 'F');
-  doc.setFont(F, 'bold'); doc.setFontSize(18); doc.setTextColor(21, 4, 2);
-  doc.text(mech?.name || 'Workshop', 15, 20);
-  doc.setFont(F, 'normal'); doc.setFontSize(8.5); doc.setTextColor(90, 90, 90);
-  const wl = [mech?.address, mech?.phone, mech?.email, mech?.nzbn ? `NZBN ${mech.nzbn}` : null].filter(Boolean) as string[];
-  wl.forEach((l, i) => doc.text(String(l), 15, 26 + i * 4.5));
-  doc.setFont(F, 'bold'); doc.setFontSize(14); doc.setTextColor(255, 24, 0); doc.text('TAX INVOICE', 195, 20, { align: 'right' });
-  doc.setFont(F, 'normal'); doc.setFontSize(9); doc.setTextColor(21, 4, 2);
-  const today = nzTodayIso();
-  [[`Invoice`, invoiceNo], ['Date', fmtNzDate(today)], ['Due', dueDate ? fmtNzDate(dueDate) : billTo?.terms === 'claim' ? 'Per claim' : 'On receipt']].forEach(([k, v], i) => {
-    doc.setTextColor(120, 120, 120); doc.text(k, 150, 27 + i * 5); doc.setTextColor(21, 4, 2); doc.text(v, 195, 27 + i * 5, { align: 'right' });
-  });
-  let y = 50;
-  doc.setDrawColor(226, 232, 240); doc.line(15, y, 195, y); y += 7;
-  doc.setFont(F, 'bold'); doc.setFontSize(9); doc.text('BILL TO', 15, y); doc.text('VEHICLE', 120, y); y += 5;
-  doc.setFont(F, 'normal');
+// Images for a document, fetched with a time limit. A missing one just leaves it out.
+async function pdfImage(url: string): Promise<string | null> {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(3500) });
+    const type = r.headers.get('content-type') || '';
+    if (!r.ok || !/^image\//.test(type)) return null;
+    const bytes = Buffer.from(await r.arrayBuffer());
+    return bytes.length > 6 * 1024 * 1024 ? null : `data:${type};base64,${bytes.toString('base64')}`;
+  } catch { return null; }
+}
+// A workshop can write its own profile row, so only a file in our storage is fetched as its logo.
+const workshopLogo = (url: unknown) => {
+  const ours = `${String(process.env.SUPABASE_URL || '').replace(/\/$/, '')}/storage/v1/object/public/`;
+  return typeof url === 'string' && url.startsWith(ours) && !url.includes('..') ? pdfImage(url) : Promise.resolve(null);
+};
+
+// The quote or tax invoice for a booking as it stands. `isPublic` (the quote link) leaves out the
+// customer's contact details.
+async function buildBookingPdf(supabase: any, row: any, o: { invoice: boolean; isPublic?: boolean; billTo?: any; dueDate?: string | null; invoiceNo?: string }): Promise<Buffer> {
+  const summary = paymentSummary(row);
+  const ctx = await getBookingContext(row.id);
+  const columns = 'name, address, phone, email, nzbn, cancellation_notice_hours, cancellation_partial_refund_pct';
+  let { data: mech, error } = await supabase.from('profiles').select(`${columns}, profile_photo_url`).eq('id', row.mechanic_id).maybeSingle();
+  if (error) ({ data: mech } = await supabase.from('profiles').select(columns).eq('id', row.mechanic_id).maybeSingle());
+  const { meta: rawMeta, draft: _draft, ...live } = row.quote_items || {};
+  const meta = rawMeta || {};
+  const billTo = o.billTo || null;
+
+  const split = !!billTo && summary.customerShare > 0;
+  const total = billTo ? summary.accountShare : summary.total;
+  const paid = billTo ? summary.accountPaid : summary.paid;
+  const due = billTo ? summary.accountBalance : summary.balance;
+  const settled = total > 0 && !(due > 0);
+  const gst = round2(total * 3 / 23);
+  const day = (v: any) => fmtNzDate(String(v).slice(0, 10));
+
+  let items = quoteItemLines(live);
+  if (!items.length) {
+    const names = (row.service_ids || []).map((id: string) => SERVICE_NAMES[id] || id).join(', ');
+    items = [{ label: names || row.description || 'Workshop services', amount: summary.total }];
+  }
+
   const bizName = billTo?.legalName || billTo?.company;
-  const bl = (billTo
+  const customer = (billTo
     ? [bizName, billTo.company && billTo.legalName && billTo.company !== billTo.legalName ? `t/a ${billTo.company}` : null,
        bizName && billTo.name && billTo.name !== bizName ? `Attn: ${billTo.name}` : (!bizName ? billTo.name : null),
-       ...(String(billTo.address || '').split(/\n|,\s*/)), billTo.nzbn ? `NZBN ${billTo.nzbn}` : null, billTo.email]
-    : [ctx.custName, ctx.email, ctx.custPhone]).filter(Boolean) as string[];
-  bl.slice(0, 7).forEach((l, i) => doc.text(String(l).trim(), 15, y + i * 4.6));
-  [ctx.vehicleLabel || row.vehicle_rego, billTo && ctx.custName ? `Driver: ${ctx.custName}` : null, row.mileage_out ? `${Number(row.mileage_out).toLocaleString()} km` : null, row.completed_at ? `Completed ${fmtNzDate(String(row.completed_at).slice(0, 10))}` : null]
-    .filter(Boolean).forEach((l, i) => doc.text(String(l), 120, y + i * 4.6));
-  y += Math.max(bl.slice(0, 7).length, 3) * 4.6 + 8;
-  doc.setFont(F, 'bold'); doc.setFillColor(247, 247, 249); doc.rect(15, y - 5, 180, 8, 'F');
-  doc.text('Description', 18, y); doc.text('Amount', 192, y, { align: 'right' }); y += 8;
-  doc.setFont(F, 'normal');
-  const { meta: _m, draft: _d, ...live } = row.quote_items || {};
-  let lines = quoteLinesOf(live);
-  if (!lines.length) lines = [{ label: (row.service_ids || []).join(', ') || 'Workshop services', amount: summary.total }];
-  for (const ln of lines) {
-    if (y > 250) { doc.addPage(); y = 20; }
-    const wrapped = doc.splitTextToSize(ln.label, 140);
-    doc.text(wrapped, 18, y); doc.text(`${ln.amount < 0 ? '-' : ''}$${Math.abs(ln.amount).toFixed(2)}`, 192, y, { align: 'right' });
-    y += wrapped.length * 4.6 + 2;
+       ...(o.isPublic ? [] : [...String(billTo.address || '').split(/\n|,\s*/), billTo.nzbn ? `NZBN ${billTo.nzbn}` : null, billTo.email])]
+    : [ctx.custName, ...(o.isPublic ? [] : [ctx.email, ctx.custPhone])]).filter(Boolean) as string[];
+  const km = Number(row.mileage_out || row.mileage_in) || 0;
+  const vehicle = [(ctx.vehicleLabel || row.vehicle_rego || '').replace(/^\((.*)\)$/, '$1'), billTo && ctx.custName ? `Driver: ${ctx.custName}` : null,
+    km ? `Odometer: ${km.toLocaleString('en-NZ')} km` : null, row.completed_at ? `Completed ${new Date(row.completed_at).toLocaleDateString('en-NZ', { timeZone: 'Pacific/Auckland' })}` : null].filter(Boolean) as string[];
+
+  const totals: [string, string, boolean?][] = [];
+  if (split) totals.push(['Job total', money(summary.total)], ['Less customer share', money(-summary.customerShare)]);
+  if (o.invoice) totals.push(['Subtotal excl. GST', money(total - gst)], ['GST (15%)', money(gst)]);
+  totals.push([o.invoice ? 'Total (GST incl.)' : 'Total (GST incl.)', money(total), !o.invoice || !(paid > 0)]);
+  if (o.invoice && paid > 0) totals.push(['Paid', money(-paid)], ['Amount due', money(Math.max(0, due)), true]);
+
+  const payment: [string, string][] = [];
+  if (row.date) payment.push(['Drop-off', day(row.date)]);
+  if (row.payment_method) payment.push(['Payment method', String(row.payment_method) === 'torqued' ? 'Online via Torqued' : String(row.payment_method).replace(/_/g, ' ')]);
+  if (o.invoice) {
+    if (billTo?.reference) payment.push(['Claim / PO number', billTo.reference]);
+    if (!settled) {
+      payment.push(['Due', o.dueDate ? day(o.dueDate) : billTo?.terms === 'claim' ? 'Per claim' : 'On receipt']);
+      if (billTo?.termsLabel) payment.push(['Terms', billTo.termsLabel]);
+      if (billTo?.manualTerms) payment.push(['Conditions', billTo.manualTerms]);
+      if (!billTo) payment.push(['Pay online', quoteLink(row.id)]);
+    }
   }
-  y += 2; doc.line(15, y, 195, y); y += 7;
-  const tot = (k: string, v: string, bold = false) => { doc.setFont(F, bold ? 'bold' : 'normal'); doc.text(k, 120, y); doc.text(v, 192, y, { align: 'right' }); y += 6; };
-  // Billed to an account for part of the job (e.g. insurer pays all but the excess).
-  const split = !!billTo && summary.customerShare > 0;
-  const invTotal = billTo ? summary.accountShare : summary.total;
-  const invPaid = billTo ? summary.accountPaid : summary.paid;
-  const invDue = billTo ? summary.accountBalance : summary.balance;
-  if (split) {
-    tot('Job total (GST incl.)', `$${summary.total.toFixed(2)}`);
-    tot('Less: paid by the customer / excess', `-$${summary.customerShare.toFixed(2)}`);
+
+  const upcoming = !['completed', 'cancelled'].includes(String(row.status)) && !!row.date;
+  const notes = [{ title: 'Notes', text: String(live.notes || row.quote_note || '') },
+    { title: 'Comments & recommendations', text: String(meta.recommendations || '') }];
+  if (upcoming && !row.is_cold_quote) {
+    const hours = mech?.cancellation_notice_hours ?? 24, refund = mech?.cancellation_partial_refund_pct ?? 50;
+    notes.push({ title: 'Cancellation policy', text: `Cancel at least ${hours} hours before drop-off for a full refund. Later cancellations are refunded ${refund}%.` });
   }
-  const gst = round2(invTotal * 3 / 23);
-  tot('Subtotal (excl. GST)', `$${(invTotal - gst).toFixed(2)}`);
-  tot('GST (15%)', `$${gst.toFixed(2)}`);
-  tot(split ? 'Invoice total (GST incl.)' : 'Total (GST incl.)', `$${invTotal.toFixed(2)}`, true);
-  if (invPaid > 0) tot('Paid', `-$${invPaid.toFixed(2)}`);
-  doc.setTextColor(255, 24, 0); tot('Amount due', `$${invDue.toFixed(2)}`, true); doc.setTextColor(21, 4, 2);
-  y += 4;
-  doc.setFont(F, 'bold'); doc.setFontSize(9); doc.text('Payment terms', 15, y); y += 5; doc.setFont(F, 'normal'); doc.setFontSize(8.5);
-  const termLines = [billTo?.reference ? `Claim / PO number: ${billTo.reference}` : null, billTo?.termsLabel || 'Due on receipt', billTo?.manualTerms || null,
-    billTo ? null : `Pay online: https://torqued.site/customer?quote=${row.id}`, `Please quote ${invoiceNo} as your reference.`].filter(Boolean) as string[];
-  termLines.forEach(t => { const w = doc.splitTextToSize(t, 180); doc.text(w, 15, y); y += w.length * 4.4 + 1; });
-  doc.setFontSize(7.5); doc.setTextColor(150, 150, 150);
-  doc.text('Tax invoice issued via Torqued. Prices include 15% GST.', 15, 287);
+
+  const [logo, qr] = await Promise.all([
+    workshopLogo(mech?.profile_photo_url),
+    pdfImage(qrImageUrl(o.invoice ? bookingLink(row.mechanic_id) : quoteLink(row.id))),
+  ]);
+  const doc = renderDocument(new jsPDF({ unit: 'mm', format: 'a4', compress: true }), {
+    title: o.invoice ? 'TAX INVOICE' : 'SERVICE QUOTE',
+    meta: o.invoice
+      ? [['Invoice', o.invoiceNo || `INV-${String(row.id).toUpperCase().slice(-8)}`], ['Date', fmtNzDate(nzTodayIso())], ['Ref', String(row.id).toUpperCase()]]
+      : [['Ref', String(row.id).toUpperCase()], ['Date', fmtNzDate(nzTodayIso())]],
+    logo, fallbackLogo: logo ? null : await pdfImage(LOGO_URL),
+    workshop: [mech?.name || 'Workshop', mech?.address, mech?.phone, mech?.email, mech?.nzbn ? `NZBN ${mech.nzbn}` : null].filter(Boolean) as string[],
+    customerHeading: billTo ? 'BILL TO' : 'CUSTOMER',
+    customer, vehicle,
+    itemsHeading: o.invoice ? 'ITEMISED INVOICE' : 'ITEMISED QUOTE',
+    items, totals,
+    stamp: o.invoice && settled ? 'PAID IN FULL' : null,
+    details: [{ title: o.invoice ? 'BOOKING & PAYMENT' : 'BOOKING', rows: payment }],
+    notes,
+    qr: { image: qr, text: o.invoice ? `Scan to book your next visit with ${mech?.name || 'your workshop'}.` : 'Scan the QR code to accept this quote and book instantly.' },
+    footer: `${o.invoice ? 'Tax invoice' : 'Quote'} issued via Torqued. Prices include 15% GST.`,
+  });
   return Buffer.from(doc.output('arraybuffer'));
 }
 
@@ -3935,8 +3991,8 @@ async function sendTaxInvoice(supabase: any, row: any, opts: { email: boolean })
   const dueDate = meta.invoiceDue || (account ? accountDueDate(account) : null);
   const invoiceNo = meta.invoiceNo || `INV-${String(row.id).toUpperCase().slice(-8)}`;
   const ctx = await getBookingContext(row.id);
-  const { data: mech } = await supabase.from('profiles').select('name, address, phone, email, nzbn').eq('id', row.mechanic_id).maybeSingle();
-  const pdf = buildTaxInvoicePdf({ row, ctx, mech, billTo: snap, dueDate, invoiceNo, summary: s });
+  const { data: mech } = await supabase.from('profiles').select('name, email').eq('id', row.mechanic_id).maybeSingle();
+  const pdf = await buildBookingPdf(supabase, row, { invoice: true, billTo: snap, dueDate, invoiceNo });
   let emailed = false; let reason: string | null = null; let sentTo: string | null = null;
   if (opts.email) {
     const to = snap?.email || ctx.email;
@@ -4604,9 +4660,14 @@ app.post('/api/mechanic/car-ready', async (req, res) => {
     }
     await supabase.from('bookings').update(updatePayload).eq('id', bookingId);
 
+    // The workshop's comments print on the final invoice, so they're saved before it's made.
+    const quoteItems = notes?.trim()
+      ? await mergeQuoteMeta(supabase, bookingId, { recommendations: String(notes).trim().slice(0, 1500) })
+      : booking.quote_items;
+
     // Invoice: the mechanic's choice at check-out, or (older clients) automatic for accounts.
     const billTo = booking.quote_items?.meta?.billTo;
-    const doneRow = { ...booking, ...updatePayload };
+    const doneRow = { ...booking, ...updatePayload, quote_items: quoteItems };
     let invoice: any = null;
     try {
       let send = sendInvoice === true && paymentSummary(doneRow).total > 0;
@@ -5891,9 +5952,11 @@ app.get('/api/mechanic/onboarding-status', async (req, res) => {
     if (!id) return res.status(400).json({ error: 'id required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.json({ complete: true });
-    const { data } = await supabase.from('profiles')
+    const { data, error } = await supabase.from('profiles')
       .select('onboarding_complete, agreement_signed_at, name, legal_name, address, nzbn, owner_name, owner_phone, phone, years_in_trade')
-      .eq('id', id).single();
+      .eq('id', id).maybeSingle();
+    // A failed read mustn't look like a brand-new account, which would send a set-up workshop back to setup.
+    if (error) return res.status(503).json({ error: 'Could not load your workshop.' });
     res.json({
       complete: !!data?.onboarding_complete,
       agreementSigned: !!data?.agreement_signed_at,
@@ -5904,7 +5967,7 @@ app.get('/api/mechanic/onboarding-status', async (req, res) => {
       } : null,
     });
   } catch {
-    res.json({ complete: true, agreementSigned: true, profile: null });
+    res.status(503).json({ error: 'Could not load your workshop.' });
   }
 });
 
@@ -6568,7 +6631,10 @@ app.get('/api/fleet-prices', async (req, res) => {
     const rego = req.query.rego ? String(req.query.rego).toUpperCase().trim() : null;
     // vehicleModelId can be passed directly when the customer has confirmed their exact variant
     const vehicleModelIdParam = req.query.vehicleModelId ? String(req.query.vehicleModelId) : null;
-    if (!rego && !vehicleModelIdParam) return res.json({ prices: {} });
+    // A workshop quoting a car that isn't on file yet can name it instead.
+    const typedMake = String(req.query.make || '').trim().slice(0, 40), typedModel = String(req.query.model || '').trim().slice(0, 60);
+    const typed = typedMake && typedModel ? { make: typedMake, model: typedModel, year: Number(req.query.year) || null, variant: null } : null;
+    if (!rego && !vehicleModelIdParam && !typed) return res.json({ prices: {} });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.json({ prices: {} });
 
@@ -6618,11 +6684,13 @@ app.get('/api/fleet-prices', async (req, res) => {
     }
 
     if (!vmRows?.length) {
-      if (!rego) return res.json({ prices: {}, timingDrive: null, vehicleId: null });
+      if (!rego && !typed) return res.json({ prices: {}, timingDrive: null, vehicleId: null });
 
       // 1. Resolve make/model/year from the customer's vehicle record
-      const { data: cv } = await supabase
-        .from('vehicles').select('make, model, year, variant').eq('rego', rego).single();
+      const { data: onFile } = rego
+        ? await supabase.from('vehicles').select('make, model, year, variant').eq('rego', rego).maybeSingle()
+        : { data: null };
+      const cv = onFile?.make ? onFile : typed;
       if (!cv?.make) return res.json({ prices: {}, timingDrive: null, vehicleId: null });
       custVehicle = { ...cv, make: normalizeMake(cv.make) };
       // Registry SubModel stored at plate lookup (e.g. "GTI TSI 147kW") — used
