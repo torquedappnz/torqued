@@ -1,6 +1,7 @@
 // A pre-purchase inspection the workshop starts itself has no booking. Completing one puts a job
 // under Completed jobs, so it can be invoiced and paid like any other.
 import crypto from 'crypto';
+import { isPpiJob } from '../lib/ppiChecklist.js';
 
 export const PPI_FEE = 199;
 
@@ -9,7 +10,7 @@ const nzWall = (d: Date) => {
     .formatToParts(d).reduce((o: any, x) => ({ ...o, [x.type]: x.value }), {});
   return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
 };
-const open = (r: any) => (r.service_ids || []).includes('ppi') && !['cancelled', 'declined'].includes(r.status);
+const open = (r: any) => isPpiJob(r) && !['cancelled', 'declined'].includes(r.status);
 // From the inspection's random id, so linking it twice can't make two jobs.
 const jobId = (ppiId: string) => 'CQPPI' + crypto.createHash('sha256').update(String(ppiId)).digest('hex').slice(0, 16).toUpperCase();
 
@@ -18,7 +19,7 @@ type Merge = (supabase: any, bookingId: string, meta: Record<string, any>) => Pr
 /** The job this completed inspection belongs to: the booking it was done for, or a new one. */
 export async function jobForInspection(supabase: any, ppi: any, merge: Merge, bookingId?: string): Promise<string | null> {
   if (!ppi?.rego || !ppi.mechanic_id) return null;
-  const { data, error } = await supabase.from('bookings').select('id, status, service_ids, quote_items, vehicle_rego').eq('mechanic_id', ppi.mechanic_id).eq('vehicle_rego', ppi.rego);
+  const { data, error } = await supabase.from('bookings').select('id, status, service_ids, quote_items, vehicle_rego, description').eq('mechanic_id', ppi.mechanic_id).eq('vehicle_rego', ppi.rego);
   if (error) throw new Error(error.message);
   const rows = (data ?? []).filter(open);
   const job = rows.find((r: any) => r.id === bookingId)
@@ -49,9 +50,9 @@ export async function jobForInspection(supabase: any, ppi: any, merge: Merge, bo
 export async function linkInspections(supabase: any, mechanicId: string, merge: Merge): Promise<number> {
   const { data: done, error } = await supabase.from('ppi_inspections').select('*').eq('mechanic_id', mechanicId).eq('status', 'completed').order('completed_at', { ascending: false });
   if (error || !done?.length) return 0;
-  const { data: rows } = await supabase.from('bookings').select('id, service_ids, quote_items, vehicle_rego, date, completed_at').eq('mechanic_id', mechanicId);
+  const { data: rows } = await supabase.from('bookings').select('id, service_ids, quote_items, vehicle_rego, date, completed_at, description').eq('mechanic_id', mechanicId);
   const day = (v: any) => (v ? nzWall(new Date(v)).slice(0, 10) : '');
-  const ppiRows = (rows ?? []).filter((r: any) => (r.service_ids || []).includes('ppi'));
+  const ppiRows = (rows ?? []).filter(isPpiJob);
   const linked = new Set(ppiRows.map((r: any) => r.quote_items?.meta?.ppiId).filter(Boolean));
   const covered = new Set(ppiRows.flatMap((r: any) => [r.completed_at, r.date].filter(Boolean).map(v => `${r.vehicle_rego}|${day(v)}`)));
   let made = 0;

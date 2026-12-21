@@ -3963,7 +3963,7 @@ async function buildBookingPdf(supabase: any, row: any, o: { invoice: boolean; i
     meta: o.invoice
       ? [['Invoice', o.invoiceNo || `INV-${String(row.id).toUpperCase().slice(-8)}`], ['Date', fmtNzDate(nzTodayIso())], ['Ref', String(row.id).toUpperCase()]]
       : [['Ref', String(row.id).toUpperCase()], ['Date', fmtNzDate(nzTodayIso())]],
-    logo, fallbackLogo: logo ? null : await pdfImage(LOGO_URL),
+    logo, torquedLogo: await pdfImage(LOGO_URL),
     workshop: [mech?.name || 'Workshop', mech?.address, mech?.phone, mech?.email, mech?.nzbn ? `NZBN ${mech.nzbn}` : null].filter(Boolean) as string[],
     customerHeading: billTo ? 'BILL TO' : 'CUSTOMER',
     customer, vehicle,
@@ -8094,9 +8094,10 @@ app.post('/api/mechanic/ppi', async (req, res) => {
       completed_at: complete ? new Date().toISOString() : null,
     };
     if (id) {
-      const { data: existingPpi } = await supabase.from('ppi_inspections').select('mechanic_id').eq('id', id).maybeSingle();
+      const { data: existingPpi } = await supabase.from('ppi_inspections').select('mechanic_id, status, completed_at').eq('id', id).maybeSingle();
       if (existingPpi && String(existingPpi.mechanic_id) !== String(mechanicId)) return res.status(404).json({ error: 'Inspection not found' });
       payload.id = id;
+      if (existingPpi?.status === 'completed' && !complete) { payload.status = 'completed'; payload.completed_at = existingPpi.completed_at; }
     }
     const { data, error } = await supabase.from('ppi_inspections').upsert(payload, { onConflict: 'id' }).select().single();
     if (error) return res.status(500).json({ error: error.message });
@@ -8145,6 +8146,9 @@ ${emailPara(pdfBase64 ? 'See the attached PDF for the full itemised inspection r
     }
 
     let jobId: string | null = null;
+    if (!complete && bookingId && data?.id) {
+      await mergeQuoteMeta(supabase, String(bookingId), { ppiId: data.id }).catch(e => console.warn('[ppi] link failed:', e.message));
+    }
     if (complete && data?.rego) {
       try { jobId = await jobForInspection(supabase, data, mergeQuoteMeta, bookingId ? String(bookingId) : undefined); }
       catch (e) { console.warn('[ppi] job failed:', (e as Error).message); }
@@ -8157,6 +8161,7 @@ ${emailPara(pdfBase64 ? 'See the attached PDF for the full itemised inspection r
 });
 
 // GET /api/mechanic/ppi-report?bookingId= — the saved inspection behind one of this workshop's jobs.
+// With draft=1, one still in progress counts too, to carry on with it.
 app.get('/api/mechanic/ppi-report', async (req, res) => {
   try {
     const supabase = getSupabaseAdmin();
@@ -8164,11 +8169,17 @@ app.get('/api/mechanic/ppi-report', async (req, res) => {
     const mechanicId = (req as any).mechanicId;
     const row = await loadOwnedBooking(supabase, String(req.query.bookingId || ''), mechanicId);
     if (!row) return res.status(404).json({ error: 'Job not found' });
-    const mine = () => supabase.from('ppi_inspections').select('*').eq('mechanic_id', mechanicId).eq('status', 'completed');
+    const draft = req.query.draft === '1';
+    const mine = () => supabase.from('ppi_inspections').select('*').eq('mechanic_id', mechanicId);
     const id = row.quote_items?.meta?.ppiId;
-    const { data, error } = id ? await mine().eq('id', id).limit(1) : await mine().eq('rego', row.vehicle_rego).order('completed_at', { ascending: false }).limit(1);
+    // Without a link, only this car's unfinished one carries into an open job: an old report must not
+    // pre-fill a new inspection.
+    const wanted = draft && row.status !== 'completed' ? 'in_progress' : 'completed';
+    const { data, error } = id ? await mine().eq('id', id).limit(1)
+      : await mine().eq('rego', row.vehicle_rego).eq('status', wanted).order('created_at', { ascending: false }).limit(1);
     if (error) throw new Error(error.message);
-    res.json({ ppi: data?.[0] || null });
+    const ppi = data?.[0] || null;
+    res.json({ ppi: ppi && (draft || ppi.status === 'completed') ? ppi : null });
   } catch (err) {
     console.error('[mechanic/ppi-report]', err);
     res.status(500).json({ error: 'Could not load the report' });

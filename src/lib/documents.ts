@@ -8,7 +8,7 @@ export interface DocumentInput {
   title: string;                       // 'TAX INVOICE' or 'SERVICE QUOTE'
   meta: [string, string][];            // reference, date, due date
   logo?: string | null;                // the workshop's own logo, as a data URL
-  fallbackLogo?: string | null;        // Torqued's, when the workshop has none
+  torquedLogo?: string | null;         // small at bottom left; at the top only when the workshop has no logo
   workshop: string[];                  // name first
   customerHeading?: string;
   customer: string[];
@@ -74,10 +74,10 @@ export function renderDocument(doc: jsPDF, d: DocumentInput): jsPDF {
     const scale = Math.min(55 / p.width, 20 / p.height);
     doc.addImage(image, p.fileType, 15, 8 + (20 - p.height * scale) / 2, p.width * scale, p.height * scale, undefined, 'FAST');
   };
-  let logoDrawn = false;
-  for (const image of [d.logo, d.fallbackLogo]) {
+  let logoDrawn = false, ownLogo = false;
+  for (const image of [d.logo, d.torquedLogo]) {
     if (logoDrawn || !image) continue;
-    try { place(image); logoDrawn = true; } catch { /* a file the PDF can't read: try the next */ }
+    try { place(image); logoDrawn = true; ownLogo = image === d.logo; } catch { /* a file the PDF can't read: try the next */ }
   }
   if (!logoDrawn) { font('bold', 15); doc.text(wrap(d.workshop[0], 90)[0] || 'Workshop', 15, 20); }
   font('bold', 13); doc.text(d.title, 195, 13, { align: 'right' });
@@ -174,8 +174,20 @@ export function renderDocument(doc: jsPDF, d: DocumentInput): jsPDF {
   const pages = doc.getNumberOfPages();
   for (let i = 1; i <= pages; i++) {
     doc.setPage(i);
+    // Torqued's mark, faint, on a page that carries the workshop's own logo.
+    let textAt = 15;
+    if (ownLogo && d.torquedLogo) {
+      try {
+        const p = doc.getImageProperties(d.torquedLogo), w = 19, h = w * p.height / p.width;
+        const faint = (opacity: number) => doc.setGState(new (doc as any).GState({ opacity }));
+        faint(0.55);
+        doc.addImage(d.torquedLogo, p.fileType, 15, 291.5 - h, w, h, 'torqued-mark', 'FAST');
+        faint(1);
+        textAt = 37;
+      } catch { /* the footer text still names Torqued */ }
+    }
     font('normal', 7.5, [150, 150, 150]);
-    doc.text(plain(d.footer), 15, 290);
+    doc.text(plain(d.footer), textAt, 289);
     if (pages > 1) doc.text(`Page ${i} of ${pages}`, 195, 290, { align: 'right' });
   }
   return doc;
