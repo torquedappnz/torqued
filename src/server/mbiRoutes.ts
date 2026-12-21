@@ -11,6 +11,8 @@ import {
   premiumFor, serviceEvidence, CLAIM_STATUSES,
   type CarFacts, type Excess, type PayPlan, type Rates, type Term,
 } from '../lib/mbi.js';
+import { conditionsOfCover, type CocPolicy } from '../lib/mbiWording.js';
+import { renderCoc } from '../lib/mbiPdf.js';
 import { Refused, route } from './shared.js';
 
 export interface MbiDeps {
@@ -22,6 +24,8 @@ export interface MbiDeps {
   lookupPlateData: (plate: string) => Promise<{ make: string; model: string; year: number; variant: string; fuelType: string | null; engineCc: number | null; latestOdometer: number | null } | null>;
   mergeQuoteMeta: (supabase: any, bookingId: string, patch: Record<string, any>, items?: Record<string, any> | null) => Promise<any>;
   quoteTotalOf: (row: any) => number;
+  /** The Torqued logo as a data URL, or null. */
+  torquedLogo: () => Promise<string | null>;
   buildBookingPdf: (supabase: any, row: any, o: { invoice: boolean; isPublic?: boolean; billTo?: any; dueDate?: string | null; invoiceNo?: string }) => Promise<Buffer>;
 }
 
@@ -235,6 +239,7 @@ export function mbiRoutes(app: express.Express, deps: MbiDeps) {
     const quoteTotal = booking ? deps.quoteTotalOf(booking) : 0;
     return {
       claim: claimOut(claim, policy), policy: policyOut(policy),
+      inspection: claim.inspection_report || booking?.quote_items?.meta?.inspection || null,
       booking: booking ? { id: booking.id, status: booking.status, date: booking.date, quoteTotal, paid: booking.payment_status === 'confirmed' } : null,
       preview: booking && quoteTotal > 0 && claim.insurer_pays == null ? claimSplit(quoteTotal, policy.excess, rates.claimLimit[policy.tier as 1 | 2]) : null,
     };
@@ -278,7 +283,12 @@ export function mbiRoutes(app: express.Express, deps: MbiDeps) {
     if (req.body?.enabled !== undefined) patch.enabled = !!req.body.enabled;
     if (req.body?.underwriter) {
       const u = req.body.underwriter;
-      patch.underwriter = { name: str(u.name, 80), email: str(u.email, 120), phone: str(u.phone, 40), address: str(u.address, 200), policyWording: str(u.policyWording, 300) };
+      patch.underwriter = {
+        name: str(u.name, 80), email: str(u.email, 120), phone: str(u.phone, 40), address: str(u.address, 200),
+        // for the Conditions of Cover
+        legalName: str(u.legalName, 120), rating: str(u.rating, 120), administrator: str(u.administrator, 160),
+        complaints: str(u.complaints, 200), disputeScheme: str(u.disputeScheme, 160), privacyUrl: str(u.privacyUrl, 200),
+      };
     }
     if (req.body?.rates) patch.rates = mergeRates(req.body.rates);
     ok(await supabase.from('mbi_settings').update(patch).eq('id', 1));
@@ -328,6 +338,8 @@ export function mbiRoutes(app: express.Express, deps: MbiDeps) {
     }
     if (req.body?.decision !== 'approve') throw new Refused(400, 'Approve or decline.');
     const booking = c.inspection_booking_id ? ok<any>(await supabase.from('bookings').select('*').eq('id', c.inspection_booking_id).maybeSingle()) : null;
+    // Every claim starts with the diagnostic inspection: no findings recorded, nothing to decide on.
+    if (!String((c.inspection_report || booking?.quote_items?.meta?.inspection)?.findings || '').trim()) throw new Refused(409, 'The workshop hasn’t recorded the inspection findings yet. A claim is decided after the inspection and the quote.');
     const total = Number(req.body?.repairTotal) > 0 ? Number(req.body.repairTotal) : booking ? deps.quoteTotalOf(booking) : 0;
     if (!(total > 0)) throw new Refused(400, 'There’s no quote yet. Wait for the workshop to write one, or enter the repair total.');
     const split = claimSplit(total, p.excess, settings.rates.claimLimit[p.tier as 1 | 2], req.body?.coveredAmount !== undefined && req.body.coveredAmount !== '' ? Number(req.body.coveredAmount) : null);
@@ -360,6 +372,42 @@ export function mbiRoutes(app: express.Express, deps: MbiDeps) {
     if (status === 'mechanic_paid') patch.mechanic_paid_at = now;
     ok(await supabase.from('mbi_claims').update(patch).eq('id', c.id));
     res.json({ success: true });
+  }));
+
+  // ── Conditions of Cover (the policy wording and certificate), as a PDF ─────
+  async function cocPdf(supabase: any, policy: any | null) {
+    const settings = await loadSettings(supabase);
+    let cp: CocPolicy | null = null;
+    if (policy) {
+      const holder = ok<any>(await supabase.from('profiles').select('name, email, address').eq('id', policy.owner_id).maybeSingle());
+      cp = {
+        number: policyNumber(Number(policy.number)), holderName: holder?.name || holder?.email || 'Policyholder', holderEmail: holder?.email, holderAddress: holder?.address,
+        car: [policy.year, policy.make, policy.model].filter(Boolean).join(' '), rego: policy.rego, odometer: policy.odometer,
+        tier: policy.tier, hybrid: !!policy.hybrid, excess: policy.excess, term: policy.term_years, plan: policy.pay_plan, premium: Number(policy.premium),
+        start: policy.start_date, end: policy.end_date, claimableFrom: policy.claimable_from,
+      };
+    }
+    // Until an insurer is signed up and the wording approved, it is a sample, not an offer.
+    const sample = !settings.enabled || !settings.underwriter?.legalName;
+    return renderCoc(conditionsOfCover({ rates: settings.rates, underwriter: settings.underwriter, policy: cp, sample }), { logo: await deps.torquedLogo() });
+  }
+  const sendPdf = (res: express.Response, pdf: Buffer, name: string) => {
+    res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', `inline; filename="${name}"`); res.send(pdf);
+  };
+  app.get('/api/mbi/policies/:id/coc.pdf', ...gate, route('mbi/coc', async (req, res) => {
+    const supabase = db(), { ownerId } = deps.customerOf(req);
+    const p = ok<any>(await supabase.from('mbi_policies').select('*').eq('id', req.params.id).eq('owner_id', ownerId).maybeSingle());
+    if (!p) throw new Refused(404, 'Policy not found.');
+    sendPdf(res, await cocPdf(supabase, p), `Torqued-Conditions-of-Cover-${policyNumber(Number(p.number))}.pdf`);
+  }));
+  app.get('/api/admin/mbi/policies/:id/coc.pdf', requireStaff, route('admin/mbi-coc', async (req, res) => {
+    const supabase = db();
+    const p = ok<any>(await supabase.from('mbi_policies').select('*').eq('id', req.params.id).maybeSingle());
+    if (!p) throw new Refused(404, 'Policy not found.');
+    sendPdf(res, await cocPdf(supabase, p), `Torqued-Conditions-of-Cover-${policyNumber(Number(p.number))}.pdf`);
+  }));
+  app.get('/api/admin/mbi/coc-sample.pdf', requireStaff, route('admin/mbi-coc-sample', async (_req, res) => {
+    sendPdf(res, await cocPdf(db(), null), 'Torqued-Conditions-of-Cover-sample.pdf');
   }));
 
   // The invoice to the insurer for its share of the repair.

@@ -6,7 +6,7 @@ import { Logo } from './Logo';
 import { Button } from './Button';
 import { cn } from '../utils';
 import { COVER_CONDITIONS, COVER_EXCLUSIONS, DEFAULT_RATES, paymentSchedule, type PayPlan } from '../lib/mbi';
-import { INTENT_KEY, loadMbiStatus, mbiFetch, money, setStaffKey, type MbiStatus } from '../lib/mbiClient';
+import { INTENT_KEY, loadMbiStatus, mbiFetch, money, openPdf, setStaffKey, type MbiStatus } from '../lib/mbiClient';
 
 const inputCls = 'w-full bg-background border border-border rounded-xl px-3 h-11 text-sm text-foreground placeholder:text-muted outline-none focus:border-torqued-red';
 const card = 'bg-card border border-border rounded-2xl p-5';
@@ -187,6 +187,7 @@ const PolicyList: React.FC<{ data: any; onQuote: () => void; onChanged: () => vo
             {p.start && <Fact k="Starts" v={p.start} />}{p.end && <Fact k="Ends" v={p.end} />}
             {p.claimableFrom && <Fact k="Claims open" v={p.claimableFrom} />}
           </div>
+          <button onClick={async () => { const e = await openPdf(`/api/mbi/policies/${p.id}/coc.pdf`); if (e) window.alert(e); }} className="text-xs font-bold text-torqued-red underline mr-4">Download Conditions of Cover (PDF)</button>
           {['pending_underwriter', 'awaiting_payment'].includes(p.status) && (
             <button onClick={() => cancel(p.id)} disabled={busy === p.id} className="text-xs font-bold text-muted hover:text-torqued-red">{busy === p.id ? 'Cancelling…' : 'Cancel this policy'}</button>
           )}
@@ -346,7 +347,13 @@ const ClaimDetail: React.FC<{ id: string; claim: any; onBookInspection: (c: Insu
     <div className="space-y-3 pt-2 border-t border-border text-sm">
       <p className="text-muted">{c.description}</p>
       {!d.booking && c.status === 'lodged' && <Button size="sm" onClick={() => onBookInspection({ id: c.id, number: c.number, rego: c.rego, description: c.description })} className="bg-torqued-red text-white">Book the $99 inspection</Button>}
-      {d.booking && <p className="text-xs text-muted">Inspection booking: {d.booking.status}{d.booking.quoteTotal > 0 ? ` · quote ${money(d.booking.quoteTotal)}` : ' · waiting for the workshop’s quote'}</p>}
+      {d.booking && (
+        <div className="text-xs space-y-1">
+          <p className="text-muted">Step 1 · Inspection booked{d.inspection ? ' · done' : ' · the workshop is yet to record its findings'}</p>
+          {d.inspection && <p className="rounded-lg bg-background border border-border p-2 text-muted"><span className="font-black uppercase tracking-widest text-[10px]">What the workshop found</span><br />{d.inspection.findings}</p>}
+          <p className="text-muted">Step 2 · Quote{d.booking.quoteTotal > 0 ? `: ${money(d.booking.quoteTotal)}` : d.inspection ? ': being written' : ': after the inspection'}</p>
+        </div>
+      )}
       {split && (
         <div className="rounded-xl bg-background border border-border p-3 space-y-1">
           <div className="flex justify-between"><span className="text-muted">Your policy pays</span><span className="font-black text-emerald-600">{money(split.insurer)}</span></div>

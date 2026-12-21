@@ -91,6 +91,6 @@ test('dates and stored rates', () => {
   assert.equal(claimableFrom('2026-12-22', 30), '2027-01-21');
   const r = mergeRates({ perYear: { 1: 700 }, claimLimit: '6000', hybridLoading: 'x' });
   assert.equal(r.perYear[1], 700); assert.equal(r.perYear[2], DEFAULT_RATES.perYear[2]);
-  assert.equal(r.claimLimit, 6000); assert.equal(r.hybridLoading, DEFAULT_RATES.hybridLoading);
+  assert.deepEqual(r.claimLimit, { 1: 6000, 2: 6000 }, 'one figure from an older rate card applies to both plans'); assert.equal(r.hybridLoading, DEFAULT_RATES.hybridLoading);
   assert.deepEqual(mergeRates(null), DEFAULT_RATES);
 });
