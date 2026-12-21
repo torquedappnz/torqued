@@ -4,7 +4,8 @@ import { ImportWizard } from '../components/ImportWizard';
 import { VehicleHistory } from '../components/ImportedRecords';
 import { AccountPanel } from '../components/AccountPanel';
 import { PricedJobs } from '../components/PricedJobs';
-import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink } from '../lib/documents';
+import { renderPpiReport } from '../lib/ppiReport';
+import { renderDocument, quoteItemLines, money, qrImageUrl, bookingLink, quoteLink, BOOK_HEADING } from '../lib/documents';
 import type { PricedJob } from '../lib/jobPricing';
 import { DecimalInput } from '../components/DecimalInput';
 import { PLANS, LAUNCH_OFFER, planById, PlanTier } from '../plans';
@@ -683,6 +684,25 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     } catch (e: any) { alert(`Couldn’t make the PDF: ${e?.message || 'please try again'}`); }
   };
 
+  // The saved inspection behind a job, as its report.
+  const downloadPpiReport = async (job: any) => {
+    try {
+      const r = await mechanicFetch(`/api/mechanic/ppi-report?bookingId=${encodeURIComponent(job.id)}`);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'Could not load the report');
+      const p = d.ppi;
+      if (!p) { alert('There’s no saved inspection report for this job yet.'); return; }
+      const logo = (profileData.profilePhotoUrl ? await logoDataUrl(profileData.profilePhotoUrl) : null) || await fetchDataUrl('/torqued-logo.png');
+      const doc = renderPpiReport(new jsPDF({ unit: 'mm', format: 'a4', compress: true }), {
+        workshop: profileData.name || 'Workshop', address: profileData.address, logo,
+        customerName: p.customer_name || '', customerEmail: p.customer_email || '',
+        vehicle: [p.make, p.model, p.submodel].filter(Boolean).join(' '), rego: p.rego || '', mileage: p.mileage, date: p.completed_at,
+        checklist: p.checklist || [], comments: p.inspector_comments || '', recommendations: p.recommendations || '',
+      });
+      downloadBase64Pdf(doc.output('datauristring').split(',')[1], `Torqued-PPI-${String(p.rego || job.id).toUpperCase()}.pdf`);
+    } catch (e: any) { alert(e?.message || 'Couldn’t make the report.'); }
+  };
+
   // ── Channels & quote status (shared by diary + Quotes section) ────────────
   type Channel = 'online' | 'phone' | 'walk_in' | 'manual';
   const CHANNEL_META: Record<Channel, { label: string; dot: string; block: string }> = {
@@ -1111,7 +1131,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
         : [['Total (GST incl.)', money(d.total), true]],
       stamp: paid ? 'PAID IN FULL' : null,
       notes: [{ title: 'Notes', text: d.notes || '' }, { title: 'Comments & recommendations', text: row?.quote_items?.meta?.recommendations || '' }],
-      qr: { image: qr, text: paid ? `Scan to book your next visit with ${profileData.name || 'us'}.` : 'Scan the QR code to accept this quote and book instantly.' },
+      codes: [{ heading: BOOK_HEADING, image: qr, text: paid ? `Scan to book your next visit with ${profileData.name || 'us'}.` : 'Scan to pay and book this quote as it is.' }],
       footer: `${paid ? 'Tax invoice' : 'Quote'} issued via Torqued. Prices include 15% GST.`,
     });
     return doc.output('datauristring').split(',')[1];
@@ -1176,6 +1196,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   }, [user?.id]);
 
   // Load mechanic data from Supabase on mount
+  const [jobsReload, setJobsReload] = useState(0);   // bumped when a job is made elsewhere in the portal
   useEffect(() => {
     if (!user) return;
 
@@ -1313,7 +1334,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
     fetch('/api/part-categories').then(r => r.json()).then(d => setPartCategories(d.categories || [])).catch(() => {});
     mechanicFetch(`/api/mechanic/reorder-queue?mechanicId=${user.id}`).then(r => r.json()).then(d => setReorderQueue(d.items || [])).catch(() => {});
-  }, [user]);
+  }, [user, jobsReload]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [billingStartDate, setBillingStartDate] = useState<string | null>(null);
@@ -1346,6 +1367,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [ppiPreloadName, setPpiPreloadName] = useState('');
   const [ppiPreloadEmail, setPpiPreloadEmail] = useState('');
   const [ppiPreloadMileage, setPpiPreloadMileage] = useState('');
+  const [ppiPreloadBooking, setPpiPreloadBooking] = useState('');
   // Editing a customer's contact details from the Customers tab
   const [editCustomer, setEditCustomer] = useState<any | null>(null);
   const CUST_BLANK = { name: '', email: '', phone: '', type: 'individual' as 'individual' | 'business', legalName: '', company: '', nzbn: '', address: '',
@@ -3979,19 +4001,23 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               );
             })()}
             <div className="flex flex-wrap gap-2 items-center">
-              {(j.service_ids || []).includes('ppi') && (
-                <button type="button" className={actCls(j.status === 'completed' ? 'plain' : 'primary')} onClick={() => {
+              {(j.service_ids || []).includes('ppi') && (j.status === 'completed' || j.quote_items?.meta?.ppiId) && (
+                <button type="button" className={actCls('plain')} onClick={() => downloadPpiReport(j)}>PPI report</button>
+              )}
+              {(j.service_ids || []).includes('ppi') && j.status !== 'completed' && (
+                <button type="button" className={actCls('primary')} onClick={() => {
                   setPpiPreloadRego(j.vehicle_rego || '');
                   setPpiPreloadName(j.customer_name && j.customer_name !== j.vehicle_rego ? j.customer_name : '');
                   setPpiPreloadEmail(j.email || j.customer_email || '');
-                  setPpiPreloadMileage(j.status === 'completed' && j.mileage_out ? String(j.mileage_out) : j.mileage_in ? String(j.mileage_in) : '');
+                  setPpiPreloadMileage(j.mileage_in ? String(j.mileage_in) : '');
+                  setPpiPreloadBooking(j.id);
                   setActiveTab('health'); setHealthSubtab('ppi');
-                }}>{j.status === 'completed' ? 'PPI report' : 'Start PPI'}</button>
+                }}>{j.quote_items?.meta?.ppiId ? 'Redo PPI' : 'Start PPI'}</button>
               )}
               <button type="button" className={actCls('plain')} onClick={() => openQuoteEditor(jobShape)}>Edit quote</button>
               <button type="button" className={actCls('plain')} onClick={() => messageCustomer(jobShape)}>Message customer</button>
               {j.status !== 'completed' && <button type="button" className={actCls('primary')} onClick={() => recordMileage(jobShape, 'out')}>Check out</button>}
-              <button type="button" className={actCls('plain')} onClick={() => ps.billTo ? accountInvoice(j, false) : exportInvoice(j)}>PDF</button>
+              <button type="button" className={actCls('plain')} onClick={() => ps.billTo ? accountInvoice(j, false) : exportInvoice(j)}>{j.status === 'completed' ? 'Tax invoice' : 'PDF'}</button>
               <button type="button" className={actCls('plain')} onClick={() => jobNotes[j.id]?.open ? setJobNotes(p => ({...p, [j.id]: {...p[j.id], open: false}})) : openJobNotes(j.id)}>
                 Notes{(jobNotes[j.id]?.notes?.length ?? 0) > 0 ? ` (${jobNotes[j.id]!.notes.length})` : ''}
               </button>
@@ -4579,7 +4605,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
       </div>
       {healthSubtab === 'health'
         ? <VehicleHealthLookup mechanicId={user?.id} />
-        : <PrePurchaseInspection key={ppiPreloadRego || 'ppi'} mechanicId={user?.id} workshopName={profileData.name} workshopAddress={profileData.address} initialRego={ppiPreloadRego || undefined} initialCustomerName={ppiPreloadName || undefined} initialCustomerEmail={ppiPreloadEmail || undefined} initialMileage={ppiPreloadMileage || undefined} />}
+        : <PrePurchaseInspection key={ppiPreloadRego || 'ppi'} mechanicId={user?.id} workshopName={profileData.name} workshopAddress={profileData.address} initialRego={ppiPreloadRego || undefined} initialCustomerName={ppiPreloadName || undefined} initialCustomerEmail={ppiPreloadEmail || undefined} initialMileage={ppiPreloadMileage || undefined} logo={profileData.profilePhotoUrl || undefined} bookingId={ppiPreloadBooking || undefined}
+          onCompleted={() => setJobsReload(n => n + 1)} onInvoice={jobId => accountInvoice({ id: jobId }, false)} />}
     </div>
   );
 
