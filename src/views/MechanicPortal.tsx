@@ -976,8 +976,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     w.focus();
     w.print();
   };
-  const runsheetPicker = (iso: string, onPick: (v: string) => void) => (
-    <div className="flex items-center justify-center gap-2 flex-wrap">
+  const runsheetPicker = (iso: string, onPick: (v: string) => void, stacked = false) => (
+    <div className={stacked ? 'flex flex-col gap-2' : 'flex items-center justify-center gap-2 flex-wrap'}>
       <input type="date" value={iso} aria-label="Runsheet date" onChange={e => { if (e.target.value) onPick(e.target.value); }}
         className="bg-background border border-border rounded-lg px-3 py-1.5 text-xs font-bold text-foreground outline-none focus:border-torqued-red" />
       <Button variant="outline" size="sm" className="border-border text-foreground hover:bg-background whitespace-nowrap" onClick={() => printRunsheet(iso)}>🖨 Print runsheet</Button>
@@ -1949,8 +1949,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     const todaysJobs = pastJobs.filter((j: any) => isConfirmedCalendarJob(j) && localISO(new Date(j.date)) === localISO(new Date()))
       .sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime());
     return (
-    <div className="space-y-6">
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <Card className="p-3 sm:p-4 space-y-1 bg-card border-border">
           <p className="text-[10px] font-bold uppercase text-muted">Today's Jobs</p>
           <div className="flex items-end gap-2">
@@ -1969,17 +1969,17 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             <h3 className="text-xl sm:text-3xl text-foreground">{incomingJobs.length}</h3>
           </div>
         </Card>
-        <Card className="p-3 sm:p-4 space-y-1 bg-torqued-red text-white border-none">
-          <p className="text-[10px] font-bold uppercase text-white/60 text-xs">Couriers</p>
+        <Card className="p-3 sm:p-4 space-y-1 bg-torqued-red text-white border-torqued-red">
+          <p className="text-[10px] font-bold uppercase text-white/60">Couriers</p>
           <div className="flex items-end gap-2">
             <h3 className="text-xl sm:text-3xl text-white">{deliveredParts.filter(d => d.eta.includes('Today')).length}</h3>
           </div>
         </Card>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 space-y-6">
-          <Card className="p-6 space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
+        <div className="lg:col-span-2 xl:col-span-3">
+          <Card className="h-full p-6 flex flex-col gap-6">
             <div className="flex justify-between items-center">
               <h3 className="text-xl">Weekly Revenue</h3>
             <select className="bg-transparent text-xs font-bold uppercase outline-none">
@@ -1987,7 +1987,8 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
               <option>Last Week</option>
             </select>
           </div>
-          <div className="h-[300px] w-full">
+          <div className="relative flex-1 min-h-[300px] w-full">
+            <div className="absolute inset-0">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={weeklyRevenueData}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="currentColor" className="opacity-10" />
@@ -2019,57 +2020,13 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                 <Bar dataKey="amount" fill="#FF1800" radius={[6, 6, 0, 0]} barSize={40} />
               </BarChart>
             </ResponsiveContainer>
+            </div>
           </div>
         </Card>
       </div>
 
-      <div className="space-y-6">
-          {/* Courier Overview Widget */}
-          <Card className="p-6 space-y-6 bg-background text-foreground border-none relative overflow-hidden group">
-            <div className="absolute top-0 right-0 p-8 opacity-10 group-hover:opacity-20 transition-opacity">
-              <Package size={120} />
-            </div>
-            <div className="relative z-10">
-              <div className="flex justify-between items-start mb-6">
-                <div>
-                   <h3 className="text-xl">Courier Feed</h3>
-                   <p className="text-muted text-[10px] font-bold uppercase tracking-widest mt-1">Manual entries</p>
-                </div>
-                <Button variant="ghost" size="sm" className="bg-card text-foreground border-none h-8 text-[10px]" onClick={() => {
-                  const supplier = prompt('Supplier / courier name:'); if (!supplier?.trim()) return;
-                  const items = parseInt(prompt('Number of parts:') || '0', 10) || 0;
-                  const eta = prompt('ETA (e.g. Tomorrow 9:00 AM):') || 'TBC';
-                  setDeliveredParts(prev => [{ id: Math.random().toString(36).slice(2), supplier: supplier.trim(), items, eta, status: 'Expected', icon: '📦' }, ...prev]);
-                }}>+ Add delivery</Button>
-              </div>
-
-              <div className="space-y-4">
-                {deliveredParts.length === 0 && <p className="text-sm text-muted italic py-2">No deliveries logged. Tap "+ Add delivery" to track one.</p>}
-                {deliveredParts.map(delivery => (
-                  <div key={delivery.id} className="flex gap-4 items-center bg-card p-3 rounded-2xl transition-all border border-border">
-                    <div className="text-2xl">{delivery.icon}</div>
-                    <div className="flex-1">
-                      <div className="flex justify-between items-center">
-                         <h4 className="text-sm font-bold">{delivery.supplier}</h4>
-                         <span className="text-[10px] font-mono text-emerald-500 font-bold uppercase">{delivery.status}</span>
-                      </div>
-                      <div className="flex justify-between items-center mt-1">
-                         <p className="text-xs text-muted">{delivery.items} parts arriving</p>
-                         <p className="text-[10px] font-bold text-muted">{delivery.eta}</p>
-                      </div>
-                    </div>
-                    <button onClick={() => setDeliveredParts(prev => prev.filter(d => d.id !== delivery.id))} className="text-muted hover:text-torqued-red"><X size={14} /></button>
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-6 pt-6 border-t border-border">
-                 <p className="text-[10px] font-bold uppercase tracking-widest text-muted italic">Automated courier tracking coming soon</p>
-              </div>
-            </div>
-          </Card>
-
-          <Card className="p-6 space-y-6 bg-card border-border">
+      <div className="lg:col-span-2 xl:col-span-1 flex flex-col">
+          <Card className="flex-1 p-6 flex flex-col gap-4 bg-card border-border">
             <h3 className="text-xl text-foreground">Today's Schedule</h3>
             <div className="space-y-4">
               {todaysJobs.length === 0 && <p className="text-xs text-muted italic">No jobs scheduled for today.</p>}
@@ -2079,27 +2036,65 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                   className="flex gap-4 items-start pb-4 border-b border-border last:border-0 cursor-pointer hover:bg-background -mx-2 px-2 rounded-xl transition-all"
                   onClick={() => { setActiveTab('jobs'); setJobsSubtab(job.status === 'completed' ? 'history' : 'today'); }}
                 >
-                  <div className="text-xs font-bold text-muted pt-1">{new Date(job.date).toLocaleTimeString('en-NZ', { hour: '2-digit', minute: '2-digit' })}</div>
-                  <div className="flex-1">
-                    <h4 className="text-sm font-bold text-foreground">{job.vehicle_label || job.vehicle_rego || job.customer_name || 'Job'}</h4>
+                  <div className="w-16 shrink-0 text-xs font-bold text-muted pt-0.5">{new Date(job.date).toLocaleTimeString('en-NZ', { hour: '2-digit', minute: '2-digit' })}</div>
+                  <div className="flex-1 min-w-0">
+                    <h4 className="text-sm font-bold text-foreground break-words">{job.vehicle_label || job.vehicle_rego || job.customer_name || 'Job'}</h4>
                     <p className="text-xs text-muted">{(job.service_ids || []).map((id: string) => SERVICES.find((s: any) => s.id === id)?.name || id).join(', ') || jobSummaryTitle(job)}</p>
-                  </div>
-                  <span className={cn(
-                    "text-[10px] font-bold uppercase px-2 py-0.5 rounded shrink-0",
+                    <span className={cn(
+                    "inline-block mt-1.5 text-[10px] font-bold uppercase px-2 py-0.5 rounded",
                     job.status === 'in_progress' ? "bg-torqued-red text-white" : "bg-background text-muted"
                   )}>
                     {job.status === 'in_progress' ? 'In Progress' : job.status}
-                  </span>
+                    </span>
+                  </div>
                 </div>
               ))}
             </div>
-            <div className="space-y-2">
-              {runsheetPicker(runsheetDate, setRunsheetDate)}
+            <div className="space-y-2 mt-auto">
+              {runsheetPicker(runsheetDate, setRunsheetDate, true)}
               <Button variant="outline" fullWidth size="sm" className="border-border text-foreground hover:bg-background" onClick={() => setActiveTab('calendar')}>View Full Calendar</Button>
             </div>
           </Card>
         </div>
       </div>
+
+        {/* Courier Overview Widget */}
+        <Card className="p-6 space-y-4 bg-card border-border">
+            <div className="flex justify-between items-center gap-4 flex-wrap">
+            <div>
+              <h3 className="text-xl text-foreground">Courier Feed</h3>
+              <p className="text-muted text-[10px] font-bold uppercase tracking-widest mt-1">Manual entries</p>
+            </div>
+            <Button variant="outline" size="sm" className="shrink-0 border-border text-foreground hover:bg-background" onClick={() => {
+              const supplier = prompt('Supplier / courier name:'); if (!supplier?.trim()) return;
+              const items = parseInt(prompt('Number of parts:') || '0', 10) || 0;
+              const eta = prompt('ETA (e.g. Tomorrow 9:00 AM):') || 'TBC';
+              setDeliveredParts(prev => [{ id: Math.random().toString(36).slice(2), supplier: supplier.trim(), items, eta, status: 'Expected', icon: '📦' }, ...prev]);
+            }}>+ Add delivery</Button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+              {deliveredParts.length === 0 && <p className="col-span-full text-sm text-muted italic">No deliveries logged. Tap "+ Add delivery" to track one.</p>}
+              {deliveredParts.map(delivery => (
+                <div key={delivery.id} className="flex gap-3 items-center bg-background p-3 rounded-2xl transition-all border border-border">
+                  <div className="text-2xl">{delivery.icon}</div>
+                  <div className="flex-1">
+                    <div className="flex justify-between items-center">
+                       <h4 className="text-sm font-bold">{delivery.supplier}</h4>
+                       <span className="text-[10px] font-mono text-emerald-500 font-bold uppercase">{delivery.status}</span>
+                    </div>
+                    <div className="flex justify-between items-center mt-1">
+                       <p className="text-xs text-muted">{delivery.items} parts arriving</p>
+                       <p className="text-[10px] font-bold text-muted">{delivery.eta}</p>
+                    </div>
+                  </div>
+                  <button onClick={() => setDeliveredParts(prev => prev.filter(d => d.id !== delivery.id))} className="text-muted hover:text-torqued-red"><X size={14} /></button>
+                </div>
+              ))}
+            </div>
+
+            <p className="text-[10px] font-bold uppercase tracking-widest text-muted">Automated courier tracking coming soon</p>
+        </Card>
     </div>
     );
   };
@@ -5589,7 +5584,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   }
 
   return (
-    <div className="mech-ui font-raleway min-h-screen bg-background text-foreground flex flex-col md:flex-row transition-colors duration-300 overflow-x-hidden">
+    <div className="mech-ui font-raleway min-h-screen bg-background text-foreground flex flex-col md:flex-row transition-colors duration-300 overflow-x-clip">
       {/* Mobile Header */}
       <div className="md:hidden p-4 border-b border-border flex justify-between items-center bg-background sticky top-0 z-50">
         <Logo />
