@@ -1071,6 +1071,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [fleetQuoteRange, setFleetQuoteRange] = useState<{ low: number; high: number } | null>(null);
   const [fleetVehicleId, setFleetVehicleId] = useState<string | null>(null);
   const [fleetPricesRaw, setFleetPricesRaw] = useState<Record<string, any>>({});
+  // True once the lookup for this car has come back, even if it found nothing to price.
+  const [fleetLookupDone, setFleetLookupDone] = useState(false);
   const [waterPumpInDB, setWaterPumpInDB] = useState(false);
   const [differentialInDB, setDifferentialInDB] = useState(false);
   const [differentialApplicable, setDifferentialApplicable] = useState(false);
@@ -2224,7 +2226,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   // A diagnostic booking needs something to go on: words, a warning light or a fault code.
   const diagHasConcern = !!diagnosticComment.trim() || diagLights.length > 0 || parseFaultCodes(diagCodes).length > 0;
   // Have the real per-vehicle prices arrived from /api/fleet-prices yet?
-  const fleetPricesLoaded = Object.keys(fleetPricesRaw).length > 0;
+  // No instant prices at all for this car (and it isn't an EV, which has its own message).
+  // (The server always adds the flat-fee jobs — WoF, diagnostic, PPI — even for a car it can't match.)
+  const hasInstantPrices = Object.keys(fleetPricesRaw).some(id => !['wof', 'diag_inspection', 'ppi'].includes(id));
+  const fleetNoMatch = fleetLookupDone && !hasInstantPrices && !isEV;
+  const fleetPricesLoaded = Object.keys(fleetPricesRaw).length > 0 || fleetNoMatch;
   // A service that is offered but has no real instant price. We never invent a
   // number — these route to a precise quote the workshop returns within 1
   // business hour. (e.g. timing chain, water pump, unknown-fluid transmission.)
@@ -2348,6 +2354,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     setManualHistory([]);
     // Nothing about the last car's engine carries over to this one.
     setFleetPricesRaw({});
+    setFleetLookupDone(false);
     setFleetVehicleId(null);
     setVehicleTimingDrive(null);
     setWaterPumpRecommended(false);
@@ -2429,6 +2436,8 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
             if (fp?.differentialInDB !== undefined) setDifferentialInDB(!!fp.differentialInDB);
             if (fp?.differentialApplicable !== undefined) setDifferentialApplicable(!!fp.differentialApplicable);
           }
+          // A reply with no prices means the car is too specialised for an instant quote.
+          if (fp && typeof fp === 'object' && 'prices' in fp) setFleetLookupDone(true);
         })
         .catch(() => {/* fleet prices are best-effort */});
       // Load any saved/imported service history for this vehicle
@@ -4146,7 +4155,25 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
             {quotePath === 'service' ? (
               <div className="space-y-6">
-                {cityShops.shops.length > 0 && (
+                {fleetNoMatch && (
+                  <div className="p-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 flex items-start gap-3">
+                    <span className="text-2xl leading-none" aria-hidden>🚧</span>
+                    <div className="space-y-2 min-w-0">
+                      <p className="text-sm font-bold text-amber-500">Looks like we've hit a speed bump!</p>
+                      <p className="text-xs text-muted leading-relaxed">
+                        This one's a little too specialised for an instant quote. Submit a request, and your chosen mechanic will get in touch within <span className="text-foreground font-semibold">1 business hour</span>.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setShowUnlistedQuote(true)}
+                        className="px-4 py-2 text-xs font-black uppercase tracking-widest bg-torqued-red text-white rounded-xl hover:bg-red-600 transition-all"
+                      >
+                        Request a quote
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {cityShops.shops.length > 0 && !fleetNoMatch && (
                   <p className="text-sm text-muted">
                     {directBookProfile ? <>Prices at <span className="font-semibold text-foreground">{directBookProfile.name}</span>.</>
                       : cityShops.city ? <>Prices from the lowest-priced Torqued workshop in <span className="font-semibold text-foreground">{cityShops.city}</span>.</>
@@ -4486,7 +4513,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         <Clock size={13} className="text-amber-500 mt-0.5 shrink-0" />
                         <p className="text-[11px] text-muted leading-relaxed">
                           {selectedQuoteJobs.map(id => serviceDisplayName(id, SERVICES.find(s => s.id === id)?.name || id)).join(', ')}
-                          {selectedQuoteJobs.length === 1 ? ' needs' : ' need'} a precise quote — your workshop confirms the exact price within <span className="text-foreground font-semibold">1 business hour</span>, before any work starts. You can still book your priced jobs now.
+                          {selectedQuoteJobs.length === 1 ? ' needs' : ' need'} a precise quote — your workshop confirms the exact price within <span className="text-foreground font-semibold">1 business hour</span>, before any work starts.{fleetNoMatch ? '' : ' You can still book your priced jobs now.'}
                         </p>
                       </div>
                     )}
