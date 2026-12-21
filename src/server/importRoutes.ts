@@ -23,7 +23,7 @@ export const TARGET: Record<Category, { table: string; owner: 'workshop_id' | 'm
   job_types: { table: 'workshop_job_types', owner: 'workshop_id', fields: ['name', 'description', 'price_cents', 'duration_minutes'], links: [] },
   customers: { table: 'workshop_customers', owner: 'workshop_id', fields: ['name', 'company', 'phone', 'phone_other', 'email', 'address', 'notes', 'source_created_on', 'account_type'], links: [] },
   vehicles: { table: 'workshop_vehicles', owner: 'workshop_id', fields: ['rego', 'vin', 'make', 'model', 'year', 'colour', 'odometer'], links: ['customer'] },
-  inventory: { table: 'mechanic_parts', owner: 'mechanic_id', fields: ['name', 'sku', 'cost_price', 'unit_price', 'quantity', 'supplier_name', 'min_stock_level'], links: [] },
+  inventory: { table: 'mechanic_parts', owner: 'mechanic_id', fields: ['name', 'sku', 'unit_price', 'sell_price_incl_gst', 'quantity', 'supplier', 'min_stock_level'], links: [] },
   quotes: { table: 'workshop_quotes', owner: 'workshop_id', fields: ['number', 'rego', 'issued_on', 'status', 'description', 'total_cents', 'total_ex_gst_cents', 'gst_cents'], links: ['customer', 'vehicle'] },
   jobs: { table: 'workshop_jobs', owner: 'workshop_id', fields: ['number', 'rego', 'date_in', 'date_out', 'status', 'description', 'mechanic_name', 'odometer'], links: ['customer', 'vehicle'] },
   invoices: { table: 'workshop_invoices', owner: 'workshop_id', fields: ['number', 'rego', 'issued_on', 'paid_status', 'description', 'total_cents', 'total_ex_gst_cents', 'gst_cents'], links: ['customer', 'vehicle', 'job'] },
