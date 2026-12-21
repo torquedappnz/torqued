@@ -115,7 +115,7 @@ export const InsuranceLanding: React.FC<{ onBack: () => void; onOpenPortal: (int
       <section className="max-w-5xl mx-auto px-4 pb-16 grid md:grid-cols-2 gap-3">
         <div className={card}><p className="font-black text-sm uppercase tracking-wide mb-2">The conditions</p><ul className="text-sm text-muted space-y-1.5 list-disc pl-5">{COVER_CONDITIONS.map(c => <li key={c}>{c}</li>)}</ul></div>
         <div className={card}><p className="font-black text-sm uppercase tracking-wide mb-2">What isn’t covered</p><ul className="text-sm text-muted space-y-1.5 list-disc pl-5">{COVER_EXCLUSIONS.map(c => <li key={c}>{c}</li>)}</ul></div>
-        <p className="md:col-span-2 text-[11px] text-muted">Cover is arranged through our insurance partner. Up to ${R.claimLimit.toLocaleString('en-NZ')} per claim once the waiting period has passed. The full policy wording applies.</p>
+        <p className="md:col-span-2 text-[11px] text-muted">Cover is arranged through our insurance partner. Up to ${R.claimLimit[1].toLocaleString('en-NZ')} per claim on Everyday and ${R.claimLimit[2].toLocaleString('en-NZ')} on European & Turbo, once the waiting period has passed. The full policy wording applies.</p>
       </section>
     </div>
   );

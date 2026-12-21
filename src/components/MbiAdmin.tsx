@@ -97,12 +97,19 @@ const FIELDS: { k: keyof Rates | string; label: string; pct?: boolean; get: (r: 
   { k: 'term3', label: '3-year discount (%)', pct: true, get: r => r.termDiscount[3], set: (r, v) => { r.termDiscount[3] = v; } },
   { k: 'hybridLoading', label: 'Hybrid loading (%)', pct: true, get: r => r.hybridLoading, set: (r, v) => { r.hybridLoading = v; } },
   { k: 'monthlyLoading', label: 'Monthly payment loading (%)', pct: true, get: r => r.monthlyLoading, set: (r, v) => { r.monthlyLoading = v; } },
-  { k: 'claimLimit', label: 'Most paid per claim ($)', get: r => r.claimLimit, set: (r, v) => { r.claimLimit = v; } },
-  { k: 'maxAge', label: 'Oldest car (years)', get: r => r.maxAge, set: (r, v) => { r.maxAge = v; } },
-  { k: 'maxOdometer', label: 'Highest odometer (km)', get: r => r.maxOdometer, set: (r, v) => { r.maxOdometer = v; } },
+  { k: 'claim1', label: 'Everyday: most paid per claim ($)', get: r => r.claimLimit[1], set: (r, v) => { r.claimLimit[1] = v; } },
+  { k: 'claim2', label: 'European & Turbo: most per claim ($)', get: r => r.claimLimit[2], set: (r, v) => { r.claimLimit[2] = v; } },
+  { k: 'termLimit', label: 'Most paid over the term ($, 0 = not set)', get: r => r.termLimit, set: (r, v) => { r.termLimit = v; } },
+  { k: 'age1', label: 'Everyday: oldest car (years)', get: r => r.maxAge[1], set: (r, v) => { r.maxAge[1] = v; } },
+  { k: 'age2', label: 'European & Turbo: oldest car (years)', get: r => r.maxAge[2], set: (r, v) => { r.maxAge[2] = v; } },
+  { k: 'km1', label: 'Everyday: highest odometer (km)', get: r => r.maxOdometer[1], set: (r, v) => { r.maxOdometer[1] = v; } },
+  { k: 'km2', label: 'European & Turbo: highest odometer (km)', get: r => r.maxOdometer[2], set: (r, v) => { r.maxOdometer[2] = v; } },
   { k: 'waitingDays', label: 'Waiting period (days)', get: r => r.waitingDays, set: (r, v) => { r.waitingDays = v; } },
+  { k: 'waitingKm', label: '…and (km driven), whichever is later', get: r => r.waitingKm, set: (r, v) => { r.waitingKm = v; } },
   { k: 'serviceMonths', label: 'Service at least every (months)', get: r => r.serviceMonths, set: (r, v) => { r.serviceMonths = v; } },
   { k: 'serviceKm', label: '…or every (km)', get: r => r.serviceKm, set: (r, v) => { r.serviceKm = v; } },
+  { k: 'graceMonths', label: 'Service grace (months)', get: r => r.serviceGraceMonths, set: (r, v) => { r.serviceGraceMonths = v; } },
+  { k: 'graceKm', label: 'Service grace (km)', get: r => r.serviceGraceKm, set: (r, v) => { r.serviceGraceKm = v; } },
 ];
 
 const Settings: React.FC<{ d: any; onSave: (u: any, r: Rates) => void }> = ({ d, onSave }) => {
@@ -137,7 +144,7 @@ const ClaimPanel: React.FC<{ id: string; call: (u: string, b?: any) => Promise<a
   if (d.error) return <p className="text-xs text-torqued-red pt-2">Could not load this claim.</p>;
   const c = d.claim, ev = d.evidence, quote = d.booking?.quoteTotal || 0;
   const repair = Number(total) > 0 ? Number(total) : quote;
-  const split = repair > 0 ? claimSplit(repair, d.policy.excess, rates.claimLimit, covered !== '' ? Number(covered) : null) : null;
+  const split = repair > 0 ? claimSplit(repair, d.policy.excess, rates.claimLimit[d.policy.tier as 1 | 2], covered !== '' ? Number(covered) : null) : null;
   const done = async (fn: () => Promise<any>, m: string) => { await act(fn, m); await reload(); onChanged(); };
   const settled = ['approved', 'declined'].includes(c.status) || ['repair_booked', 'completed', 'insurer_invoiced', 'insurer_paid', 'mechanic_paid', 'closed'].includes(c.status);
   const pdf = async () => {
@@ -171,7 +178,7 @@ const ClaimPanel: React.FC<{ id: string; call: (u: string, b?: any) => Promise<a
             <div><p className={lab}>Insurer covers (optional override)</p><input className={inp} inputMode="decimal" value={covered} onChange={e => setCovered(e.target.value)} placeholder="Total less excess" /></div>
           </div>
           <input className={inp} value={note} onChange={e => setNote(e.target.value)} placeholder="Note to the customer (needed to decline)" />
-          {split && <p className="text-xs text-muted">Insurer pays <b className="text-foreground">{money(split.insurerPays)}</b> · customer pays <b className="text-foreground">{money(split.customerPays)}</b>{split.overLimit > 0 ? ` (over the ${money(rates.claimLimit)} limit by ${money(split.overLimit)})` : ''}</p>}
+          {split && <p className="text-xs text-muted">Insurer pays <b className="text-foreground">{money(split.insurerPays)}</b> · customer pays <b className="text-foreground">{money(split.customerPays)}</b>{split.overLimit > 0 ? ` (over the ${money(rates.claimLimit[d.policy.tier as 1 | 2])} limit by ${money(split.overLimit)})` : ''}</p>}
           <div className="flex gap-2">
             <Button size="sm" disabled={!split} className="bg-emerald-600 text-white" onClick={() => done(() => call(`/api/admin/mbi/claims/${id}/decision`, { decision: 'approve', repairTotal: Number(total) || undefined, coveredAmount: covered, note }), 'Approved. The customer now only pays their share.')}>Approve</Button>
             <Button size="sm" variant="outline" disabled={!note.trim()} onClick={() => done(() => call(`/api/admin/mbi/claims/${id}/decision`, { decision: 'decline', note }), 'Declined.')}>Decline</Button>

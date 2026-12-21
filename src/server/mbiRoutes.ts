@@ -227,7 +227,7 @@ export function mbiRoutes(app: express.Express, deps: MbiDeps) {
       ...(ok<any[]>(jobs) || []).filter((j: any) => (j.service_ids || []).some((id: string) => /^(oil|full|timing|transmission|brake|spark|coolant|diff)/.test(id)))
         .map((j: any) => ({ date: j.completed_at?.slice(0, 10), mileage: j.mileage_out, work: (j.service_ids || []).join(', '), provider: 'Torqued workshop' })),
     ];
-    return serviceEvidence(records, { asOf: today(), since: policy.start_date || String(policy.created_at).slice(0, 10), months: rates.serviceMonths, km: rates.serviceKm });
+    return serviceEvidence(records, { asOf: today(), since: policy.start_date || String(policy.created_at).slice(0, 10), months: rates.serviceMonths + rates.serviceGraceMonths, km: rates.serviceKm + rates.serviceGraceKm });
   }
 
   async function claimDetail(supabase: any, claim: any, policy: any, rates: Rates) {
@@ -236,7 +236,7 @@ export function mbiRoutes(app: express.Express, deps: MbiDeps) {
     return {
       claim: claimOut(claim, policy), policy: policyOut(policy),
       booking: booking ? { id: booking.id, status: booking.status, date: booking.date, quoteTotal, paid: booking.payment_status === 'confirmed' } : null,
-      preview: booking && quoteTotal > 0 && claim.insurer_pays == null ? claimSplit(quoteTotal, policy.excess, rates.claimLimit) : null,
+      preview: booking && quoteTotal > 0 && claim.insurer_pays == null ? claimSplit(quoteTotal, policy.excess, rates.claimLimit[policy.tier as 1 | 2]) : null,
     };
   }
 
@@ -330,7 +330,7 @@ export function mbiRoutes(app: express.Express, deps: MbiDeps) {
     const booking = c.inspection_booking_id ? ok<any>(await supabase.from('bookings').select('*').eq('id', c.inspection_booking_id).maybeSingle()) : null;
     const total = Number(req.body?.repairTotal) > 0 ? Number(req.body.repairTotal) : booking ? deps.quoteTotalOf(booking) : 0;
     if (!(total > 0)) throw new Refused(400, 'There’s no quote yet. Wait for the workshop to write one, or enter the repair total.');
-    const split = claimSplit(total, p.excess, settings.rates.claimLimit, req.body?.coveredAmount !== undefined && req.body.coveredAmount !== '' ? Number(req.body.coveredAmount) : null);
+    const split = claimSplit(total, p.excess, settings.rates.claimLimit[p.tier as 1 | 2], req.body?.coveredAmount !== undefined && req.body.coveredAmount !== '' ? Number(req.body.coveredAmount) : null);
     const number = claimNumber(Number(c.number));
     ok(await supabase.from('mbi_claims').update({
       status: 'approved', repair_total: split.repairTotal, insurer_pays: split.insurerPays, customer_pays: split.customerPays, excess: split.excess,
