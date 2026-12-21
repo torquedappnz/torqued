@@ -15,7 +15,9 @@ import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../lib/supabase';
 import { awaitingPayment } from '../lib/bookingState';
-import { customerFetch, CUSTOMER_SESSION_KEY, CUSTOMER_AUTH_EXPIRED_EVENT } from '../lib/customerFetch';
+import { customerFetch, getCustomerToken, CUSTOMER_SESSION_KEY, CUSTOMER_AUTH_EXPIRED_EVENT } from '../lib/customerFetch';
+import { InsurancePanel, takeInsuranceIntent, type InsuranceClaimHandoff } from '../components/Insurance';
+import { useMbiAccess } from '../lib/mbiClient';
 import { ConcernAdvisor, concernForWorkshop, parseFaultCodes } from '../components/ConcernAdvisor';
 import { cityFromCoords, cityFromText } from '../lib/nzCities';
 import { authPasskey, registerPasskey, passkeysSupported, hasPasskey, listPasskeys, deletePasskey, describePasskey } from '../lib/passkey';
@@ -835,7 +837,11 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   const [selectedMechanic, setSelectedMechanic] = useState<Mechanic | null>(null);
   const [paymentOption, setPaymentOption] = useState<'full' | 'deposit'>('full');
   const [paymentMethod, setPaymentMethod] = useState<string | null>(null);
-  const [view, setView] = useState<'quote' | 'dashboard' | 'profile'>('quote');
+  const [view, setView] = useState<'quote' | 'dashboard' | 'profile' | 'insurance'>('quote');
+  // Insurance stays hidden until it is switched on (or a signed-in admin is previewing it).
+  const mbiAccess = useMbiAccess();
+  const [mbiStart] = useState(() => takeInsuranceIntent());
+  useEffect(() => { if (mbiStart && mbiAccess.visible) setView('insurance'); }, [mbiStart, mbiAccess.visible]);
   const [activeJobs, setActiveJobs] = useState<Job[]>([]);
   // Split the garage job list: current/upcoming work vs finished history
   const [jobsView, setJobsView] = useState<'active' | 'past'>('active');
@@ -5906,6 +5912,30 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
     }
   };
 
+  // A claim starts with the $99 inspection, booked through the normal flow. The claim number goes in the
+  // concern so the booking can be matched to the claim afterwards, even after a card payment redirect.
+  const startMbiInspection = async (claim: InsuranceClaimHandoff) => {
+    setRego(claim.rego);
+    setSelectedServices(['diag_inspection']);
+    setDiagnosticComment(`[MBI claim ${claim.number}] ${claim.description}`);
+    setStep(1);
+    await loadVehicleByRego(claim.rego);
+    setView('quote');
+  };
+  const renderInsurance = () => (
+    <motion.div key="insurance" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
+      {getCustomerToken()
+        ? <InsurancePanel startAt={mbiStart} onBookInspection={startMbiInspection} />
+        : (
+          <div className="bg-card border border-border rounded-2xl p-6 text-center space-y-3">
+            <p className="font-bold">Sign in to My Garage first</p>
+            <p className="text-sm text-muted">Enter your plate in My Garage and verify it’s you. Then come back here to get covered or make a claim.</p>
+            <Button onClick={() => setView('dashboard')} className="bg-torqued-red text-white">Go to My Garage</Button>
+          </div>
+        )}
+    </motion.div>
+  );
+
   const renderProfile = () => {
     return (
       <ProfileView
@@ -7062,6 +7092,16 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
           </div>
 
           <div className="flex gap-2 items-center">
+            {mbiAccess.visible && (
+              <Button
+                variant="outline"
+                size="sm"
+                className={cn("text-[10px] font-bold uppercase tracking-widest border-border transition-all", view === 'insurance' ? 'bg-torqued-red text-white border-torqued-red' : 'text-foreground hover:text-torqued-red hover:bg-card')}
+                onClick={() => setView('insurance')}
+              >
+                Insurance
+              </Button>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -7189,7 +7229,7 @@ export const CustomerPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
 
       <main className="flex-1 max-w-4xl mx-auto w-full p-6 py-8 md:py-16">
         <AnimatePresence mode="wait">
-          {view === 'quote' ? renderStep() : view === 'profile' ? renderProfile() : renderDashboard()}
+          {view === 'quote' ? renderStep() : view === 'profile' ? renderProfile() : view === 'insurance' ? renderInsurance() : renderDashboard()}
         </AnimatePresence>
       </main>
 
