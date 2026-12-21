@@ -3544,6 +3544,7 @@ app.post('/api/mechanic/update-quote', async (req, res) => {
     if (!bookingId) return res.status(400).json({ error: 'bookingId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    if (await refuseQuoteBeforeInspection(supabase, bookingId, res)) return;
 
     await supabase.from('bookings').update({
       quoted_price: quotedPrice != null ? Number(quotedPrice) : null,
@@ -3581,6 +3582,51 @@ async function persistQuote(supabase: any, bookingId: string, total: any, note: 
   await syncPaymentColumns(supabase, bookingId);
   return next;
 }
+
+// ── Insurance claims start with the inspection ─────────────────────────────
+// A mechanical breakdown insurance claim always starts with the diagnostic inspection. The workshop
+// records its findings first; only then can it write the quote (from priced jobs or by hand).
+const MBI_TAG = /\[MBI claim (MBC-\d+)\]/;
+function quoteBlockedUntilInspected(row: any): string | null {
+  const meta = row?.quote_items?.meta || {};
+  const insured = !!meta.mbiClaim || MBI_TAG.test(String(row?.description || ''));
+  return insured && !String(meta.inspection?.findings || '').trim()
+    ? 'This is an insurance claim. Record the inspection findings first. Only then can you write the quote.' : null;
+}
+async function refuseQuoteBeforeInspection(supabase: any, bookingId: any, res: express.Response): Promise<boolean> {
+  if (!supabase || !bookingId) return false;
+  const { data: row } = await supabase.from('bookings').select('description, quote_items').eq('id', String(bookingId)).maybeSingle();
+  const why = quoteBlockedUntilInspected(row);
+  if (why) res.status(409).json({ error: why, code: 'inspection_first' });
+  return !!why;
+}
+
+// POST /api/mechanic/inspection-report — the workshop's findings from a diagnostic inspection.
+app.post('/api/mechanic/inspection-report', async (req, res) => {
+  try {
+    const { bookingId, mechanicId } = req.body;
+    const findings = String(req.body.findings || '').trim().slice(0, 4000);
+    if (findings.length < 10) return res.status(400).json({ error: 'Write what you found, in a sentence or two at least.' });
+    const supabase = getSupabaseAdmin();
+    if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    const row = await loadOwnedBooking(supabase, bookingId, mechanicId);
+    if (!row) return res.status(404).json({ error: 'Job not found' });
+    const at = new Date().toISOString();
+    await mergeQuoteMeta(supabase, row.id, { inspection: { findings, at, by: String(mechanicId) } });
+    // An insurance claim also keeps the report, so the insurer sees it with the claim.
+    const number = Number((MBI_TAG.exec(String(row.description || ''))?.[1] || '').replace(/\D/g, '')) || null;
+    const claimId = row.quote_items?.meta?.mbiClaim?.id;
+    if (claimId || number) {
+      const q = supabase.from('mbi_claims').update({ inspection_report: { findings, at, by: String(mechanicId) }, inspected_at: at, status: 'inspected', updated_at: at });
+      const { error } = await (claimId ? q.eq('id', claimId) : q.eq('number', number).eq('rego', row.vehicle_rego));
+      if (error && !/mbi_claims|does not exist|schema cache/i.test(error.message)) console.error('[inspection-report] claim:', error.message);
+    }
+    res.json({ success: true, inspection: { findings, at } });
+  } catch (err) {
+    console.error('[inspection-report]', err);
+    res.status(500).json({ error: 'Could not save the findings' });
+  }
+});
 
 // ── Quote drafts, payment ledger & scheduling ──────────────────────────────
 // Phone/walk-in quotes (is_cold_quote) carry their own payment ledger in
@@ -4481,6 +4527,7 @@ app.post('/api/mechanic/save-quote', async (req, res) => {
     if (!bookingId) return res.status(400).json({ error: 'bookingId required' });
     const supabase = getSupabaseAdmin();
     if (!supabase) return res.status(500).json({ error: 'Database not configured' });
+    if (await refuseQuoteBeforeInspection(supabase, bookingId, res)) return;
     const { data: row } = await supabase.from('bookings').select('quote_items').eq('id', bookingId).maybeSingle();
     const prevStatus = row?.quote_items?.meta?.quoteStatus;
     // Re-saving an already-emailed quote keeps it 'sent' (the customer has a copy).
@@ -4507,6 +4554,7 @@ app.post('/api/mechanic/send-quote-pdf', async (req, res) => {
   const now = () => new Date().toISOString();
   let quoteItems: any = null;
   try {
+    if (await refuseQuoteBeforeInspection(supabase, bookingId, res)) return;
     if (supabase && bookingId) {
       quoteItems = await persistQuote(supabase, bookingId, total, note, items, { savedAt: now() });
     }
@@ -5371,7 +5419,7 @@ const importHousekeeping = importRoutes(app, importDeps);
 mbiRoutes(app, {
   getSupabaseAdmin,
   staffKeyValid: (key: string) => !!key && ((!!process.env.ADMIN_PASSWORD && key === process.env.ADMIN_PASSWORD) || !!readAdminSession(key)),
-  requireCustomer, customerOf, lookupPlateData, mergeQuoteMeta, quoteTotalOf, buildBookingPdf,
+  requireCustomer, customerOf, lookupPlateData, mergeQuoteMeta, quoteTotalOf, buildBookingPdf, torquedLogo: () => pdfImage(LOGO_URL),
 });
 
 // POST /api/admin/set-subscription — suspend/reactivate a mechanic

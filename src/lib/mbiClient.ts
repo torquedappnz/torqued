@@ -33,4 +33,16 @@ export function useMbiAccess() {
   return { loading: s === null, visible: !!s && s.ready && (s.open || s.staff), preview: !!s && !s.open && s.staff };
 }
 
+/** Open a PDF the server builds (it needs the sign-in headers, so a plain link won't do). */
+export async function openPdf(url: string, fetcher: (u: string) => Promise<Response> = mbiFetch): Promise<string | null> {
+  const win = window.open('', '_blank');   // opened first, so the click isn't blocked as a pop-up
+  try {
+    const r = await fetcher(url);
+    if (!r.ok) { win?.close(); return (await r.json().catch(() => ({}))).error || 'Could not make the document.'; }
+    const href = URL.createObjectURL(await r.blob());
+    if (win) win.location.href = href; else window.location.href = href;
+    return null;
+  } catch { win?.close(); return 'Could not connect.'; }
+}
+
 export const money = (n: number | null | undefined) => n == null ? '—' : `$${Number(n).toLocaleString('en-NZ', { minimumFractionDigits: Number.isInteger(Number(n)) ? 0 : 2, maximumFractionDigits: 2 })}`;

@@ -1708,6 +1708,7 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
   };
   const [diagnosticStep, setDiagnosticStep] = useState<'review' | 'inspect' | 'quote' | 'sent'>('review');
   const [diagnosticFindings, setDiagnosticFindings] = useState('');
+  const [findingsBusy, setFindingsBusy] = useState(false);
   const [customQuotePrice, setCustomQuotePrice] = useState('580');
   const [isAddingPart, setIsAddingPart] = useState(false);
   const [newPart, setNewPart] = useState<Partial<InventoryPart>>({ name: '', quantity: 0, unitPrice: 0, unit: 'each' });
@@ -3762,10 +3763,15 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                         <div className="space-y-4">
                           <h4 className="font-bold text-foreground">Initial Customer Complaint</h4>
                           <p className="text-sm bg-background p-4 rounded-xl italic leading-relaxed border border-border text-foreground">
-                            {job.description}
+                            {String(job.description || '').replace(/^\[MBI claim MBC-\d+\]\s*/, '')}
                           </p>
+                          {/\[MBI claim (MBC-\d+)\]/.test(String(job.description || '')) && (
+                            <div className="rounded-xl bg-violet-500/10 border border-violet-500/30 p-3 text-xs text-violet-700 dark:text-violet-300 leading-relaxed">
+                              <b>Insurance claim {/\[MBI claim (MBC-\d+)\]/.exec(String(job.description))?.[1]}.</b> Every claim starts with this diagnostic inspection. Record what you find, and only then can you write the quote (from priced jobs or by hand).
+                            </div>
+                          )}
                           <div className="pt-4">
-                            <Button fullWidth onClick={() => setDiagnosticStep('inspect')}>Begin Inspection →</Button>
+                            <Button fullWidth onClick={() => { setDiagnosticFindings(job.quoteItems?.meta?.inspection?.findings || ''); setDiagnosticStep('inspect'); }}>Begin Inspection →</Button>
                           </div>
                         </div>
                       )}
@@ -3780,7 +3786,18 @@ export const MechanicPortal: React.FC<{ onBack?: () => void }> = ({ onBack }) =>
                             onChange={(e) => setDiagnosticFindings(e.target.value)}
                           />
                           <div className="pt-4">
-                            <Button fullWidth disabled={!diagnosticFindings} onClick={() => setDiagnosticStep('quote')}>Save Findings & Quote →</Button>
+                            <Button fullWidth disabled={!diagnosticFindings.trim() || findingsBusy} onClick={async () => {
+                              setFindingsBusy(true);
+                              try {
+                                const r = await mechanicFetch('/api/mechanic/inspection-report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mechanicId: user.id, bookingId: job.id, findings: diagnosticFindings }) });
+                                const d = await r.json().catch(() => ({}));
+                                if (!r.ok) throw new Error(d.error || 'Could not save the findings');
+                                setIncomingJobs(prev => prev.map(j => j.id === job.id ? { ...j, quoteItems: { ...(j.quoteItems || {}), meta: { ...(j.quoteItems?.meta || {}), inspection: d.inspection } } } : j));
+                                setAllJobRows(prev => prev.map((row: any) => row.id === job.id ? { ...row, quote_items: { ...(row.quote_items || {}), meta: { ...(row.quote_items?.meta || {}), inspection: d.inspection } } } : row));
+                                setDiagnosticStep('quote');
+                              } catch (e: any) { window.alert(e?.message || 'Could not save the findings'); }
+                              finally { setFindingsBusy(false); }
+                            }}>{findingsBusy ? 'Saving…' : 'Save Findings & Quote →'}</Button>
                           </div>
                         </div>
                       )}

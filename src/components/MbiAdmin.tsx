@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { Button } from './Button';
 import { cn } from '../utils';
 import { claimSplit, DEFAULT_RATES, type Rates } from '../lib/mbi';
-import { money } from '../lib/mbiClient';
+import { money, openPdf } from '../lib/mbiClient';
 
 const inp = 'bg-background border border-border rounded-xl px-3 h-10 text-sm text-foreground placeholder:text-muted outline-none focus:border-torqued-red w-full';
 const box = 'bg-card border border-border rounded-2xl p-5 space-y-3';
@@ -35,7 +35,10 @@ export const MbiAdmin: React.FC<{ adminKey: string }> = ({ adminKey }) => {
     <div className="space-y-6">
       <div className="flex items-end justify-between flex-wrap gap-3">
         <h2 className="text-2xl font-black uppercase tracking-tight text-foreground">Insurance (MBI)</h2>
-        <a href="/insurance" target="_blank" rel="noreferrer" className="text-xs font-bold text-torqued-red underline">Open the customer page</a>
+        <div className="flex gap-4 text-xs font-bold text-torqued-red">
+          <button className="underline" onClick={async () => { const e = await openPdf('/api/admin/mbi/coc-sample.pdf', u => fetch(u, { headers: { 'X-Admin-Key': adminKey } })); if (e) setMsg(`✗ ${e}`); }}>Policy wording (PDF)</button>
+          <a href="/insurance" target="_blank" rel="noreferrer" className="underline">Open the customer page</a>
+        </div>
       </div>
       {msg && <p className={cn('text-sm font-bold', msg.startsWith('✗') ? 'text-torqued-red' : 'text-emerald-600')}>{msg}</p>}
 
@@ -64,6 +67,7 @@ export const MbiAdmin: React.FC<{ adminKey: string }> = ({ adminKey }) => {
                 <td className="py-2 pr-3">{money(p.premium)}</td>
                 <td className="py-2 pr-3">{p.status.replace(/_/g, ' ')}{p.start && <><br /><span className="text-muted">{p.start} → {p.end}</span></>}</td>
                 <td className="py-2 space-x-2 whitespace-nowrap">
+                  <button className="font-bold text-torqued-red" onClick={async () => { const e = await openPdf(`/api/admin/mbi/policies/${p.id}/coc.pdf`, u => fetch(u, { headers: { 'X-Admin-Key': adminKey } })); if (e) setMsg(`✗ ${e}`); }}>CoC</button>
                   {['pending_underwriter', 'awaiting_payment'].includes(p.status) && <button className="font-bold text-emerald-600" onClick={() => { const ref = window.prompt('Payment reference (optional)') ?? ''; act(() => call(`/api/admin/mbi/policies/${p.id}`, { action: 'activate', paymentRef: ref }), `${p.number} is active.`); }}>Activate</button>}
                   {p.status === 'active' && <button className="font-bold text-muted" onClick={() => act(() => call(`/api/admin/mbi/policies/${p.id}`, { action: 'expire' }), 'Marked expired.')}>Expire</button>}
                   {!['cancelled', 'expired'].includes(p.status) && <button className="font-bold text-torqued-red" onClick={() => window.confirm(`Cancel ${p.number}?`) && act(() => call(`/api/admin/mbi/policies/${p.id}`, { action: 'cancel' }), 'Cancelled.')}>Cancel</button>}
@@ -97,12 +101,19 @@ const FIELDS: { k: keyof Rates | string; label: string; pct?: boolean; get: (r: 
   { k: 'term3', label: '3-year discount (%)', pct: true, get: r => r.termDiscount[3], set: (r, v) => { r.termDiscount[3] = v; } },
   { k: 'hybridLoading', label: 'Hybrid loading (%)', pct: true, get: r => r.hybridLoading, set: (r, v) => { r.hybridLoading = v; } },
   { k: 'monthlyLoading', label: 'Monthly payment loading (%)', pct: true, get: r => r.monthlyLoading, set: (r, v) => { r.monthlyLoading = v; } },
-  { k: 'claimLimit', label: 'Most paid per claim ($)', get: r => r.claimLimit, set: (r, v) => { r.claimLimit = v; } },
-  { k: 'maxAge', label: 'Oldest car (years)', get: r => r.maxAge, set: (r, v) => { r.maxAge = v; } },
-  { k: 'maxOdometer', label: 'Highest odometer (km)', get: r => r.maxOdometer, set: (r, v) => { r.maxOdometer = v; } },
+  { k: 'claim1', label: 'Everyday: most paid per claim ($)', get: r => r.claimLimit[1], set: (r, v) => { r.claimLimit[1] = v; } },
+  { k: 'claim2', label: 'European & Turbo: most per claim ($)', get: r => r.claimLimit[2], set: (r, v) => { r.claimLimit[2] = v; } },
+  { k: 'termLimit', label: 'Most paid over the term ($, 0 = not set)', get: r => r.termLimit, set: (r, v) => { r.termLimit = v; } },
+  { k: 'age1', label: 'Everyday: oldest car (years)', get: r => r.maxAge[1], set: (r, v) => { r.maxAge[1] = v; } },
+  { k: 'age2', label: 'European & Turbo: oldest car (years)', get: r => r.maxAge[2], set: (r, v) => { r.maxAge[2] = v; } },
+  { k: 'km1', label: 'Everyday: highest odometer (km)', get: r => r.maxOdometer[1], set: (r, v) => { r.maxOdometer[1] = v; } },
+  { k: 'km2', label: 'European & Turbo: highest odometer (km)', get: r => r.maxOdometer[2], set: (r, v) => { r.maxOdometer[2] = v; } },
   { k: 'waitingDays', label: 'Waiting period (days)', get: r => r.waitingDays, set: (r, v) => { r.waitingDays = v; } },
+  { k: 'waitingKm', label: '…and (km driven), whichever is later', get: r => r.waitingKm, set: (r, v) => { r.waitingKm = v; } },
   { k: 'serviceMonths', label: 'Service at least every (months)', get: r => r.serviceMonths, set: (r, v) => { r.serviceMonths = v; } },
   { k: 'serviceKm', label: '…or every (km)', get: r => r.serviceKm, set: (r, v) => { r.serviceKm = v; } },
+  { k: 'graceMonths', label: 'Service grace (months)', get: r => r.serviceGraceMonths, set: (r, v) => { r.serviceGraceMonths = v; } },
+  { k: 'graceKm', label: 'Service grace (km)', get: r => r.serviceGraceKm, set: (r, v) => { r.serviceGraceKm = v; } },
 ];
 
 const Settings: React.FC<{ d: any; onSave: (u: any, r: Rates) => void }> = ({ d, onSave }) => {
@@ -116,7 +127,7 @@ const Settings: React.FC<{ d: any; onSave: (u: any, r: Rates) => void }> = ({ d,
       <p className="font-black uppercase tracking-wide text-sm">Underwriter and rate card</p>
       {placeholder && <p className="text-xs text-amber-600 font-bold">These are placeholder prices. Replace them with the insurer’s terms before switching insurance on.</p>}
       <div className="grid sm:grid-cols-2 gap-3">
-        {([['name', 'Insurer name'], ['email', 'Claims email'], ['phone', 'Phone'], ['address', 'Address (printed on the insurer’s invoice)']] as const).map(([k, label]) => (
+        {([['name', 'Insurer name'], ['email', 'Claims email'], ['phone', 'Phone'], ['address', 'Address (printed on the insurer’s invoice)'], ['legalName', 'Insurer legal name (Conditions of Cover)'], ['rating', 'Financial strength rating and agency'], ['administrator', 'Torqued legal entity name and NZBN'], ['complaints', 'Complaints email and phone'], ['disputeScheme', 'Approved dispute resolution scheme'], ['privacyUrl', 'Privacy policy link']] as const).map(([k, label]) => (
           <div key={k}><p className={lab}>{label}</p><input className={inp} value={(u as any)[k] || ''} onChange={e => setU({ ...u, [k]: e.target.value })} /></div>
         ))}
       </div>
@@ -137,7 +148,7 @@ const ClaimPanel: React.FC<{ id: string; call: (u: string, b?: any) => Promise<a
   if (d.error) return <p className="text-xs text-torqued-red pt-2">Could not load this claim.</p>;
   const c = d.claim, ev = d.evidence, quote = d.booking?.quoteTotal || 0;
   const repair = Number(total) > 0 ? Number(total) : quote;
-  const split = repair > 0 ? claimSplit(repair, d.policy.excess, rates.claimLimit, covered !== '' ? Number(covered) : null) : null;
+  const split = repair > 0 ? claimSplit(repair, d.policy.excess, rates.claimLimit[d.policy.tier as 1 | 2], covered !== '' ? Number(covered) : null) : null;
   const done = async (fn: () => Promise<any>, m: string) => { await act(fn, m); await reload(); onChanged(); };
   const settled = ['approved', 'declined'].includes(c.status) || ['repair_booked', 'completed', 'insurer_invoiced', 'insurer_paid', 'mechanic_paid', 'closed'].includes(c.status);
   const pdf = async () => {
@@ -152,6 +163,11 @@ const ClaimPanel: React.FC<{ id: string; call: (u: string, b?: any) => Promise<a
         <div><p className={lab}>Policy</p><p className="font-bold">{d.policy.number} · {d.policy.car}</p><p className="text-muted">Tier {d.policy.tier} · {money(d.policy.excess)} excess</p></div>
         <div><p className={lab}>Inspection / quote</p><p className="font-bold">{d.booking ? `${d.booking.status}${quote > 0 ? ` · ${money(quote)}` : ' · no quote yet'}` : 'Not booked yet'}</p></div>
         <div><p className={lab}>Decision</p><p className="font-bold">{c.statusLabel}</p>{c.insurerPays != null && <p className="text-muted">Insurer {money(c.insurerPays)} · customer {money(c.customerPays)}</p>}</div>
+      </div>
+
+      <div className="rounded-xl bg-background border border-border p-3 space-y-1">
+        <p className={lab}>Inspection findings (the quote follows these)</p>
+        {d.inspection ? <><p className="text-xs">{d.inspection.findings}</p><p className="text-[11px] text-muted">Recorded {String(d.inspection.at).slice(0, 10)}</p></> : <p className="text-xs text-amber-600 font-bold">Not recorded yet. The workshop can’t quote, and the claim can’t be decided, until it is.</p>}
       </div>
 
       {ev && (
@@ -171,9 +187,9 @@ const ClaimPanel: React.FC<{ id: string; call: (u: string, b?: any) => Promise<a
             <div><p className={lab}>Insurer covers (optional override)</p><input className={inp} inputMode="decimal" value={covered} onChange={e => setCovered(e.target.value)} placeholder="Total less excess" /></div>
           </div>
           <input className={inp} value={note} onChange={e => setNote(e.target.value)} placeholder="Note to the customer (needed to decline)" />
-          {split && <p className="text-xs text-muted">Insurer pays <b className="text-foreground">{money(split.insurerPays)}</b> · customer pays <b className="text-foreground">{money(split.customerPays)}</b>{split.overLimit > 0 ? ` (over the ${money(rates.claimLimit)} limit by ${money(split.overLimit)})` : ''}</p>}
+          {split && <p className="text-xs text-muted">Insurer pays <b className="text-foreground">{money(split.insurerPays)}</b> · customer pays <b className="text-foreground">{money(split.customerPays)}</b>{split.overLimit > 0 ? ` (over the ${money(rates.claimLimit[d.policy.tier as 1 | 2])} limit by ${money(split.overLimit)})` : ''}</p>}
           <div className="flex gap-2">
-            <Button size="sm" disabled={!split} className="bg-emerald-600 text-white" onClick={() => done(() => call(`/api/admin/mbi/claims/${id}/decision`, { decision: 'approve', repairTotal: Number(total) || undefined, coveredAmount: covered, note }), 'Approved. The customer now only pays their share.')}>Approve</Button>
+            <Button size="sm" disabled={!split || !d.inspection} className="bg-emerald-600 text-white" onClick={() => done(() => call(`/api/admin/mbi/claims/${id}/decision`, { decision: 'approve', repairTotal: Number(total) || undefined, coveredAmount: covered, note }), 'Approved. The customer now only pays their share.')}>Approve</Button>
             <Button size="sm" variant="outline" disabled={!note.trim()} onClick={() => done(() => call(`/api/admin/mbi/claims/${id}/decision`, { decision: 'decline', note }), 'Declined.')}>Decline</Button>
           </div>
         </div>

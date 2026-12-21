@@ -71,6 +71,8 @@ create table if not exists public.mbi_claims (
   decision_note         text,
   decided_by            text,
   decided_at            timestamptz,
+  inspection_report     jsonb,                         -- the mechanic's findings; the quote can only follow these
+  inspected_at          timestamptz,
   evidence              jsonb,                         -- the service history shown to the underwriter
   insurer_invoice_no    text,
   insurer_invoiced_at   timestamptz,

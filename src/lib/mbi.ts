@@ -20,12 +20,16 @@ export interface Rates {
   termDiscount: Record<Term, number>;     // off the yearly price when buying 2 or 3 years at once
   hybridLoading: number;                  // added on top for hybrids
   monthlyLoading: number;                 // paying monthly costs more than a lump sum
-  claimLimit: number;                     // most the policy pays on one claim
-  maxAge: number;                         // oldest car (years) we will cover when the policy starts
-  maxOdometer: number;                    // highest km when the policy starts
-  waitingDays: number;                    // days after the start date before a claim can be made
+  claimLimit: Record<Tier, number>;       // most the policy pays on one claim
+  termLimit: number;                      // most it pays over the whole term (0 = not set yet)
+  maxAge: Record<Tier, number>;           // oldest car (years) we will cover when the policy starts
+  maxOdometer: Record<Tier, number>;      // highest km when the policy starts
+  waitingDays: number;                    // days after the start date before a claim can be made...
+  waitingKm: number;                      // ...and km driven, whichever is later
   serviceMonths: number;                  // the car must be serviced at least this often...
   serviceKm: number;                      // ...or this many km, whichever comes first
+  serviceGraceMonths: number;             // allowed past the due date
+  serviceGraceKm: number;
 }
 
 export const DEFAULT_RATES: Rates = {
@@ -34,12 +38,16 @@ export const DEFAULT_RATES: Rates = {
   termDiscount: { 1: 0, 2: 0.04, 3: 0.07 },
   hybridLoading: 0.1,
   monthlyLoading: 0.08,
-  claimLimit: 5000,
-  maxAge: 15,
-  maxOdometer: 200000,
+  claimLimit: { 1: 5000, 2: 7500 },
+  termLimit: 0,
+  maxAge: { 1: 12, 2: 10 },
+  maxOdometer: { 1: 160000, 2: 130000 },
   waitingDays: 30,
+  waitingKm: 1000,
   serviceMonths: 12,
   serviceKm: 15000,
+  serviceGraceMonths: 1,
+  serviceGraceKm: 1000,
 };
 
 /** Stored rates can be partial or old: anything missing falls back to the default. */
@@ -47,7 +55,12 @@ export function mergeRates(stored: any): Rates {
   const r: any = { ...DEFAULT_RATES };
   if (!stored || typeof stored !== 'object') return r;
   const num = (v: any, fallback: number) => (Number.isFinite(Number(v)) && v !== '' && v !== null ? Number(v) : fallback);
-  for (const k of ['hybridLoading', 'monthlyLoading', 'claimLimit', 'maxAge', 'maxOdometer', 'waitingDays', 'serviceMonths', 'serviceKm'] as const) r[k] = num(stored[k], DEFAULT_RATES[k]);
+  for (const k of ['hybridLoading', 'monthlyLoading', 'termLimit', 'waitingDays', 'waitingKm', 'serviceMonths', 'serviceKm', 'serviceGraceMonths', 'serviceGraceKm'] as const) r[k] = num(stored[k], DEFAULT_RATES[k]);
+  // These are one figure per plan. An older rate card held a single figure for both.
+  for (const k of ['claimLimit', 'maxAge', 'maxOdometer'] as const) {
+    const v = stored[k];
+    r[k] = typeof v === 'object' && v ? { 1: num(v[1], DEFAULT_RATES[k][1]), 2: num(v[2], DEFAULT_RATES[k][2]) } : v !== undefined && Number.isFinite(Number(v)) ? { 1: Number(v), 2: Number(v) } : { ...DEFAULT_RATES[k] };
+  }
   r.perYear = { 1: num(stored.perYear?.[1], DEFAULT_RATES.perYear[1]), 2: num(stored.perYear?.[2], DEFAULT_RATES.perYear[2]) };
   r.excessDiscount = { 250: num(stored.excessDiscount?.[250], 0), 500: num(stored.excessDiscount?.[500], DEFAULT_RATES.excessDiscount[500]) };
   r.termDiscount = { 1: 0, 2: num(stored.termDiscount?.[2], DEFAULT_RATES.termDiscount[2]), 3: num(stored.termDiscount?.[3], DEFAULT_RATES.termDiscount[3]) };
@@ -106,15 +119,15 @@ export function classifyCar(car: CarFacts, rates: Rates = DEFAULT_RATES, now: Da
   const european = isEuropean(make);
   const turbo = !electric && (diesel || TURBO_WORDS.test(text) || (car.engineCc ? car.engineCc <= 1000 && /boost|turbo/i.test(text) : false));
 
+  const tier: Tier = european || turbo ? 2 : 1;
   const blockers: string[] = [];
   if (car.use === 'commercial' || COMMERCIAL_WORDS.test(text)) blockers.push('Cover is for private cars only. Vehicles used commercially (taxi, courier, rideshare, hire) are not covered.');
   if (electric) blockers.push('We can’t cover electric vehicles yet.');
   const year = Number(car.year) || 0;
-  if (year && now.getFullYear() - year > rates.maxAge) blockers.push(`The car must be no more than ${rates.maxAge} years old when the policy starts.`);
+  if (year && now.getFullYear() - year > rates.maxAge[tier]) blockers.push(`The car must be no more than ${rates.maxAge[tier]} years old when the policy starts.`);
   const km = Number(car.odometer) || 0;
-  if (km && km > rates.maxOdometer) blockers.push(`The car must have done no more than ${rates.maxOdometer.toLocaleString('en-NZ')} km when the policy starts.`);
+  if (km && km > rates.maxOdometer[tier]) blockers.push(`The car must have done no more than ${rates.maxOdometer[tier].toLocaleString('en-NZ')} km when the policy starts.`);
 
-  const tier: Tier = european || turbo ? 2 : 1;
   const reasons: string[] = [];
   if (european) reasons.push('European make');
   if (turbo) reasons.push(diesel ? 'Turbo diesel' : 'Turbocharged engine');
@@ -264,6 +277,7 @@ export const CLAIM_LABEL: Record<ClaimStatus, string> = {
   insurer_invoiced: 'Insurer invoiced', insurer_paid: 'Insurer paid', mechanic_paid: 'Workshop paid', closed: 'Closed',
 };
 
+export const PLAN_NAME: Record<Tier, string> = { 1: 'Everyday', 2: 'European & Turbo' };
 export const policyNumber = (n: number) => `MBI-${String(n).padStart(5, '0')}`;
 export const claimNumber = (n: number) => `MBC-${String(n).padStart(5, '0')}`;
 
